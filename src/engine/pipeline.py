@@ -131,6 +131,8 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     result = train_projector(model, train_ds, val_ds, cfg.train, tokenizer.pad_token_id, cfg.run.seed, log)
     for epoch, seen in enumerate(result["samples_per_epoch"]):
         manifest.record_count(f"train_epoch{epoch}_samples", len(train_ds), seen)
+    for epoch, seen in enumerate(result["val_samples_per_epoch"]):
+        manifest.record_count(f"val_epoch{epoch}_samples", len(val_ds), seen)
     manifest.set("freeze_audit", result["freeze_audit"])
     _write_jsonl(out_dir / "train_steps.jsonl", result["step_log"])
     manifest.add_artifact("train_steps", out_dir / "train_steps.jsonl", out_dir)

@@ -79,7 +79,7 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     scaler = torch.amp.GradScaler(model.device.type, enabled=precision == "fp16")
 
     history, step_log, best_val, best_state, overflow_skips, step = [], [], math.inf, None, 0, 0
-    samples_per_epoch = []
+    samples_per_epoch, val_samples_per_epoch = [], []
     for epoch in range(train_cfg.epochs):
         model.train()  # projector only; StitchedVLM.train keeps both frozen ends in eval mode
         seen, micro, running, window = 0, 0, 0.0, []
@@ -129,6 +129,7 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
         val_nll, val_seen = mean_answer_nll(model, val_loader)
         if val_seen != len(val_ds):
             raise AssertionError(f"validation saw {val_seen} samples, dataset has {len(val_ds)}")
+        val_samples_per_epoch.append(val_seen)
         if not math.isfinite(val_nll):
             raise FloatingPointError(f"non-finite validation NLL {val_nll} after epoch {epoch}")
         history.append({"epoch": epoch, "train_loss_mean": running / max(1, micro), "val_nll": val_nll,
@@ -144,7 +145,8 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     fp = {f"{side}_sha256_{when}": fingerprint(None, d[side])
           for when, d in (("before", digests_before), ("after", digests_after)) for side in ("vision", "llm")}
     return {"history": history, "step_log": step_log, "optimizer_steps": step, "overflow_skips": overflow_skips,
-            "samples_per_epoch": samples_per_epoch, "best_val_nll": best_val if best_state is not None else None,
+            "samples_per_epoch": samples_per_epoch, "val_samples_per_epoch": val_samples_per_epoch,
+            "best_val_nll": best_val if best_state is not None else None,
             "freeze_audit": {**fp, "n_vision_tensors": len(digests_after["vision"]),
                              "n_llm_tensors": len(digests_after["llm"]), "passed": True}}
 

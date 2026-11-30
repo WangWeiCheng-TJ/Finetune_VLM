@@ -33,7 +33,9 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 3. Toy preflight約1分鐘，失敗就停。
 4. 下載MMAD的DS-MVTec(釘HF commit、比對SHA256)快取到`MyDrive/finetune_vlm/data`，再複製到本機SSD。
 5. 依序跑linear probe上界、主實驗、1層Linear消融、permuted sanity，每組一個subprocess。
-6. 顯示`session_summary.md`與各run的批次異常摘要，整個session壓成`runs/<session>.zip`存回Drive。
+6. 顯示`session_summary.md`與各run的批次異常摘要。
+7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。
+8. 整個session(含圖)壓成`runs/<session>.zip`存回Drive。
 
 `QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線、518px pixel-shuffle與norm-gate三組。
 
@@ -43,7 +45,11 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 D:\Program\envs\pytorch\python.exe colab/pull_from_colab.py --src "G:/My Drive/finetune_vlm/runs/<session>.zip" --dest results
 ```
 
-逐run重驗`run_manifest.json`(狀態、樣本數expected=actual、artifact SHA256、雙端凍結稽核)，寫出`results/<session>/results_summary.md`；任何一項不符就exit 1並列出問題。
+逐run重驗`run_manifest.json`(狀態、樣本數expected=actual、artifact SHA256、雙端凍結稽核)，寫出`results/<session>/results_summary.md`；任何一項不符就exit 1並列出問題。本地重畫圖表：
+
+```powershell
+D:\Program\envs\pytorch\python.exe colab/plot_diagnostics.py session --session-dir results/<session>
+```
 
 ## Config與overlay
 

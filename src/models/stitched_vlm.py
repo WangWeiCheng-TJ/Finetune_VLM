@@ -204,14 +204,19 @@ class ToyTokenizer:
         return "".join(toks)
 
 
-def build_tiny_vision(cfg: Cfg):
-    """Tiny random ``Dinov2WithRegistersModel`` (or ``Dinov2Model`` without registers) from ``cfg.tiny``."""
+def build_tiny_vision(cfg: Cfg, attn_implementation: str | None = None):
+    """Tiny random ``Dinov2WithRegistersModel`` (or ``Dinov2Model`` without registers) from ``cfg.tiny``.
+
+    ``attn_implementation="eager"`` is only needed by tools that read attention maps.
+    """
     from transformers import Dinov2Config, Dinov2Model, Dinov2WithRegistersConfig, Dinov2WithRegistersModel
 
     t = cfg.tiny
     torch.manual_seed(cfg.run.seed)
     common = dict(hidden_size=t.vision_hidden, num_hidden_layers=t.vision_layers, num_attention_heads=t.vision_heads,
                   intermediate_size=t.vision_hidden * 2, patch_size=t.patch_size, image_size=cfg.vision.image_size)
+    if attn_implementation is not None:
+        common["attn_implementation"] = attn_implementation
     if t.num_register_tokens > 0:
         model = Dinov2WithRegistersModel(Dinov2WithRegistersConfig(num_register_tokens=t.num_register_tokens, **common))
     else:
@@ -247,11 +252,12 @@ def extract_submodule(model: nn.Module, dotted: str) -> nn.Module:
     return sub
 
 
-def load_hf_vision(cfg: Cfg):
+def load_hf_vision(cfg: Cfg, attn_implementation: str | None = None):
     from transformers import AutoModel
 
     v = cfg.vision
-    model = AutoModel.from_pretrained(v.model_id, revision=v.revision, dtype=DTYPES[v.dtype])
+    extra = {} if attn_implementation is None else {"attn_implementation": attn_implementation}
+    model = AutoModel.from_pretrained(v.model_id, revision=v.revision, dtype=DTYPES[v.dtype], **extra)
     if model.config.model_type not in ("dinov2", "dinov2_with_registers"):
         raise ValueError(f"{v.model_id} is {model.config.model_type}, expected a DINOv2 checkpoint")
     regs = getattr(model.config, "num_register_tokens", 0)
@@ -283,13 +289,13 @@ def load_hf_llm(cfg: Cfg, device: str):
     return llm, tokenizer, {"model_id": m.model_id, "revision": m.revision, "commit": commit}
 
 
-def build_vision_tower(cfg: Cfg, device: str) -> tuple[VisionTower, int, dict]:
+def build_vision_tower(cfg: Cfg, device: str, attn_implementation: str | None = None) -> tuple[VisionTower, int, dict]:
     """Frozen vision tower on ``device``; returns ``(tower, tokens per image, info)``."""
     if cfg.run.backend == "tiny_random":
-        vision_model, patch, regs, info = build_tiny_vision(cfg)
+        vision_model, patch, regs, info = build_tiny_vision(cfg, attn_implementation)
         vision_model.to(DTYPES[cfg.vision.dtype])
     else:
-        vision_model, patch, regs, info = load_hf_vision(cfg)
+        vision_model, patch, regs, info = load_hf_vision(cfg, attn_implementation)
     v = cfg.vision
     if v.keep_registers and regs == 0:
         raise ValueError("vision.keep_registers=true but the checkpoint has no register tokens")
