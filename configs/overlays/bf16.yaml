@@ -1,0 +1,10 @@
+# Ampere以上GPU(L4/A100，compute capability>=8.0)：凍結的DINOv2與LLM改bfloat16、訓練精度改bf16(不用GradScaler，沒有fp16溢位)。
+# T4沒有原生bf16，notebook只在偵測到capability>=8.0時加這個overlay；改動會記進deviations。
+vision:
+  dtype: bfloat16
+llm:
+  dtype: bfloat16
+train:
+  precision: bf16
+native_vlm:
+  dtype: bfloat16

@@ -1,0 +1,289 @@
+"""One experiment run, end to end: data -> split -> (train) -> evaluate -> diagnose -> manifest.
+
+    python -m src.engine.pipeline --config configs/stitch_dinov2_mlp_qwen.yaml \
+        [--overlay configs/overlays/quick_subset.yaml] \
+        --data-dir /content/drive/MyDrive/finetune_vlm/data --out-dir RUN_DIR --device cuda
+
+The output directory must not exist yet (runs are never overwritten). A failing run still writes
+``run_manifest.json`` with ``status=failed`` and the error, then re-raises so the caller sees a
+non-zero exit code; ``colab_runner.py`` records it as a skipped run and moves on.
+
+Artifacts of a stitch run (all listed with SHA256 in the manifest): ``projector.pt`` (the only
+trained weights), ``predictions.jsonl``, ``train_steps.jsonl`` (per optimizer step),
+``diagnostics_arrays.npz`` (per-image norms / cosines and per-sample swap ΔNLL), ``batch_summary``.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+import traceback
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from src.config import Cfg, config_sha256, load_config, load_config_with_overlays
+from src.data.defect_dataset import (DefectDataset, ImageRecordDataset, build_task_samples, collate_images,
+                                     label_space)
+from src.data.download_mmad import Fetch, dataset_dir, hf_fetcher, prepare_dataset
+from src.data.split_guard import SPLITS, group_split, k_shot, permute_images
+from src.engine.batch_summarizer import summarize_batch, summary_markdown
+from src.engine.diagnostics import (collect_tokens, cosine_report, diagnose_sample_subset, image_swap_reports,
+                                    norm_report, pooled_cosine_matrix, verdict)
+from src.engine.evaluator import (NativeVLMScorer, StitchedScorer, caption_metrics, evaluate_samples,
+                                  load_native_vlm)
+from src.engine.trainer import save_projector, train_projector
+from src.models.dinov2_probe import extract_features, knn_captions, run_probe
+from src.models.stitched_vlm import build_stitched_vlm, build_vision_tower
+from src.utils.manifest import RunManifest, git_info, sha256_file
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SUMMARY_TOP_K = 3  # rows shown per category in batch_summary.md (presentation only)
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def flat(d: dict, prefix: str = "") -> dict:
+    out = {}
+    for k, v in d.items():
+        key = f"{prefix}{k}"
+        out.update(flat(v, key + ".") if isinstance(v, dict) else {key: v})
+    return out
+
+
+def config_diff(original: dict, current: dict) -> dict:
+    a, b = flat(original), flat(current)
+    return {k: {"original": a.get(k), "current": b.get(k)} for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)}
+
+
+def local_mirror_fetcher(mirror: str | Path) -> Fetch:
+    """Serve repo files from a local folder that mirrors the HF dataset layout (e.g. a Drive copy)."""
+    root = Path(mirror)
+
+    def fetch(filename: str) -> Path:
+        path = root / filename
+        if not path.exists():
+            raise FileNotFoundError(f"{filename} not found in local mirror {root}")
+        return path
+
+    return fetch
+
+
+def make_splits(cfg: Cfg, records: list[dict]) -> dict[str, list[dict]]:
+    """Group split -> optional k-shot on train -> optional image permutation on train (sanity run)."""
+    splits = group_split(records, cfg.split.ratios.to_dict(), cfg.split.seed)
+    if cfg.split.k_shot is not None:
+        splits["train"] = k_shot(splits["train"], cfg.split.k_shot, cfg.split.seed)
+    if cfg.run.sanity == "permuted_captions":
+        splits["train"] = permute_images(splits["train"], cfg.split.seed)
+    return splits
+
+
+def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str, manifest: RunManifest) -> dict:
+    """Frozen-feature linear probe + kNN caption retrieval on train/val/eval records (counts asserted)."""
+    eval_split = cfg.eval.split if "eval" in cfg else "test"
+    feats = {}
+    for split in dict.fromkeys(("train", "val", eval_split)):
+        loader = DataLoader(ImageRecordDataset(splits[split], image_root, cfg.vision),
+                            batch_size=cfg.probe.feature_batch_size, shuffle=False, collate_fn=collate_images)
+        x, samples = extract_features(tower, loader, list(cfg.probe.pooling), device)
+        manifest.record_count(f"probe_features_{split}", len(splits[split]), len(samples))
+        feats[split] = (x, samples)
+    labels = {s: [r["label"] for r in feats[s][1]] for s in feats}
+    probe = run_probe((feats["train"][0], labels["train"]), (feats["val"][0], labels["val"]),
+                      (feats[eval_split][0], labels[eval_split]), cfg.probe, cfg.run.seed)
+    retrieved = knn_captions(feats["train"][0], [r["caption"] for r in feats["train"][1]], feats[eval_split][0],
+                             cfg.probe)
+    refs = [r["caption"] for r in feats[eval_split][1]]
+    probe["knn_caption_baseline"] = {"n_samples": len(refs), "split": eval_split,
+                                     **caption_metrics(retrieved, refs, cfg.eval.keywords if "eval" in cfg else None)}
+    return probe
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest, log):
+    model, tokenizer, info = build_stitched_vlm(cfg, device)
+    manifest.set("models", info)
+    space = label_space(records)
+    samples = {s: build_task_samples(splits[s], list(cfg.data.tasks), list(cfg.data.mcq_types), cfg.prompt, space,
+                                     cfg.split.seed) for s in SPLITS}
+
+    def make_dataset(items, with_answer):
+        return DefectDataset(items, image_root, tokenizer, cfg.prompt.system, cfg.chat, cfg.vision, model.n_visual,
+                             with_answer)
+
+    for split in SPLITS:  # fail fast: every sequence must fit chat.max_length before any GPU time is spent
+        ds = make_dataset(samples[split], True)
+        for s in ds.samples:
+            ds.encode_sample(s)
+    train_ds, val_ds = make_dataset(samples["train"], True), make_dataset(samples["val"], True)
+    result = train_projector(model, train_ds, val_ds, cfg.train, tokenizer.pad_token_id, cfg.run.seed, log)
+    for epoch, seen in enumerate(result["samples_per_epoch"]):
+        manifest.record_count(f"train_epoch{epoch}_samples", len(train_ds), seen)
+    manifest.set("freeze_audit", result["freeze_audit"])
+    _write_jsonl(out_dir / "train_steps.jsonl", result["step_log"])
+    manifest.add_artifact("train_steps", out_dir / "train_steps.jsonl", out_dir)
+    meta = {"kind": cfg.projector.kind, "n_visual_tokens": model.n_visual, "config_sha256": config_sha256(cfg)}
+    save_projector(model.projector, out_dir / "projector.pt", meta)
+    manifest.add_artifact("projector", out_dir / "projector.pt", out_dir)
+
+    model.eval()
+    scorer = StitchedScorer(model, tokenizer, make_dataset, cfg.eval, cfg.chat.answer_suffix)
+    eval_samples = samples[cfg.eval.split]
+    metrics, preds = evaluate_samples(scorer, eval_samples, cfg.eval)
+    for task, n in metrics["n_samples"].items():
+        manifest.record_count(f"eval_{task}", sum(s["task"] == task for s in eval_samples), n)
+    _write_jsonl(out_dir / "predictions.jsonl", preds)
+    manifest.add_artifact("predictions", out_dir / "predictions.jsonl", out_dir)
+
+    d = cfg.diagnostics
+    diag = diagnose_sample_subset(eval_samples, d.n_images, d.swap_seed)
+    first_per_image = list({s["image_relpath"]: s for s in reversed(diag)}.values())
+    raw, proj, tok_samples, text_norms = collect_tokens(model, scorer.loader(first_per_image, False, "right",
+                                                                             cfg.eval.batch_size))
+    manifest.record_count("diagnostics_images", len(first_per_image), len(tok_samples))
+    manifest.record_count("diagnostics_swap_samples", len(diag), len(diag))
+    labels = [s["label"] for s in tok_samples]
+    swap_reports, swap_deltas = image_swap_reports(scorer, diag, list(d.swap_modes), d.swap_seed, records)
+    report = {"norm": norm_report(proj, text_norms, d.thresholds),
+              "cosine": {"vision": cosine_report(raw, labels), "projected": cosine_report(proj, labels)},
+              "swap": swap_reports}
+    probe = probe_features(model.vision, cfg, splits, image_root, device, manifest)
+    report["probe_macro_f1"] = probe["test_macro_f1"]
+    report["llm_macro_f1"] = metrics.get("classify", {}).get("macro_f1")
+    report["verdict"] = verdict(report, d.thresholds)
+    manifest.set("diagnostics", report)
+    np.savez(out_dir / "diagnostics_arrays.npz",
+             image_relpath=np.asarray([s["image_relpath"] for s in tok_samples]), label=np.asarray(labels),
+             visual_norm=proj.float().norm(dim=-1).mean(dim=1).numpy(),       # [M] mean token L2 norm per image
+             text_norm=np.asarray(text_norms["text_per_prompt"]),              # [M] mean text-token norm per prompt
+             cosine_vision=pooled_cosine_matrix(raw), cosine_projected=pooled_cosine_matrix(proj),  # [M, M]
+             swap_sample_id=np.asarray([s["sample_id"] for s in diag]),
+             **{f"swap_delta_{mode}": v for mode, v in swap_deltas.items()})  # [S] per mode
+    manifest.add_artifact("diagnostics_arrays", out_dir / "diagnostics_arrays.npz", out_dir)
+    manifest.set("metrics", {"eval": metrics, "train": {k: result[k] for k in ("history", "optimizer_steps",
+                                                                               "overflow_skips", "best_val_nll")},
+                             "probe": {k: v for k, v in probe.items() if k != "test_predictions"}})
+    summary = summarize_batch(preds, eval_samples, list(cfg.eval.keywords.location),
+                              list(cfg.eval.keywords.morphology), SUMMARY_TOP_K)
+    (out_dir / "batch_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (out_dir / "batch_summary.md").write_text(summary_markdown(summary), encoding="utf-8")
+    manifest.add_artifact("batch_summary", out_dir / "batch_summary.json", out_dir)
+
+
+def run_linear_probe(cfg: Cfg, splits, image_root: Path, device: str, manifest: RunManifest):
+    tower, n_visual, info = build_vision_tower(cfg, device)
+    manifest.set("models", {"vision": info, "n_visual_tokens": n_visual})
+    probe = probe_features(tower, cfg, splits, image_root, device, manifest)
+    manifest.set("metrics", {"probe": {k: v for k, v in probe.items() if k != "test_predictions"}})
+    manifest.set("diagnostics", {"probe_macro_f1": probe["test_macro_f1"]})
+
+
+def run_native(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest):
+    model, processor, info = load_native_vlm(cfg, device)
+    manifest.set("models", {"native_vlm": info})
+    eval_samples = build_task_samples(splits[cfg.eval.split], list(cfg.data.tasks), list(cfg.data.mcq_types),
+                                      cfg.prompt, label_space(records), cfg.split.seed)
+    scorer = NativeVLMScorer(model, processor, image_root, cfg.prompt.system, cfg.eval)
+    metrics, preds = evaluate_samples(scorer, eval_samples, cfg.eval)
+    for task, n in metrics["n_samples"].items():
+        manifest.record_count(f"eval_{task}", sum(s["task"] == task for s in eval_samples), n)
+    _write_jsonl(out_dir / "predictions.jsonl", preds)
+    manifest.add_artifact("predictions", out_dir / "predictions.jsonl", out_dir)
+    manifest.set("metrics", {"eval": metrics})
+
+
+def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch: Fetch, git: dict,
+        code_root: Path = REPO_ROOT, overlays: list[dict] = ()) -> dict:
+    """Execute one config and write ``<out_dir>/run_manifest.json``. ``overlays`` are the records
+    returned by ``load_config_with_overlays``; each one is also listed as a deviation."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=False)
+    log_path = out_dir / "run_log.txt"
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(msg + "\n")
+
+    manifest = RunManifest(cfg.run.name, cfg.run.kind, cfg.to_dict(), config_sha256(cfg), git)
+    manifest.set("overlays", list(overlays))
+    for ov in overlays:
+        manifest.add_deviation(json.dumps({"overlay": ov["name"], "path": ov["path"], "set": ov["applied"],
+                                           "skipped_sections": ov["skipped_sections"]}, ensure_ascii=False))
+    if git.get("dirty"):
+        manifest.add_deviation("code tree had uncommitted changes when this run started")
+    if "eval" in cfg and cfg.eval.split != "test":
+        manifest.add_deviation(f"evaluated on the {cfg.eval.split} split instead of test")
+    if cfg.run.deviated_from is not None:
+        original = load_config(code_root / cfg.run.deviated_from)
+        manifest.add_deviation(json.dumps({"deviated_from": cfg.run.deviated_from,
+                                           "config_diff": config_diff(original.to_dict(), cfg.to_dict())},
+                                          ensure_ascii=False))
+    try:
+        set_seed(cfg.run.seed)
+        records, data_manifest = prepare_dataset(cfg, data_dir, fetch)
+        manifest.record_count("records", data_manifest["n_records"], len(records))
+        splits = make_splits(cfg, records)
+        image_root = dataset_dir(cfg, data_dir)
+        manifest.set("data", {"dataset_dir": str(image_root), "data_manifest": data_manifest,
+                              "split_sizes": {s: len(splits[s]) for s in SPLITS},
+                              "split_labels": {s: sorted({r["label"] for r in splits[s]}) for s in SPLITS}})
+        log(f"[{cfg.run.name}] records={len(records)} split sizes={ {s: len(splits[s]) for s in SPLITS} }")
+        if cfg.run.kind == "stitch":
+            run_stitch(cfg, splits, records, image_root, out_dir, device, manifest, log)
+        elif cfg.run.kind == "linear_probe":
+            run_linear_probe(cfg, splits, image_root, device, manifest)
+        else:
+            run_native(cfg, splits, records, image_root, out_dir, device, manifest)
+        manifest.add_artifact("run_log", log_path, out_dir)
+        manifest.finish("completed")
+    except BaseException as exc:  # record the failure in the manifest, then re-raise (never swallowed)
+        manifest.set("error", "".join(traceback.format_exception(exc))[-4000:])
+        manifest.finish("failed")
+        manifest.write(out_dir / "run_manifest.json")
+        raise
+    manifest.write(out_dir / "run_manifest.json")
+    return manifest.data
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description="Run one experiment config.")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--overlay", action="append", default=[], help="partial config merged onto --config (repeatable)")
+    ap.add_argument("--data-dir", required=True, help="dataset cache root (shared across runs)")
+    ap.add_argument("--out-dir", required=True, help="new directory for this run's outputs")
+    ap.add_argument("--device", required=True, choices=["cuda", "cpu"])
+    ap.add_argument("--bundle-manifest", default=None, help="bundle_manifest.json when running from a Colab bundle")
+    ap.add_argument("--hf-cache-dir", default=None)
+    ap.add_argument("--local-mirror", default=None, help="folder mirroring the HF dataset files (skips download)")
+    args = ap.parse_args(argv)
+    cfg, overlays = load_config_with_overlays(args.config, args.overlay)
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda requested but CUDA is not available")
+    if args.bundle_manifest:
+        bm = json.loads(Path(args.bundle_manifest).read_text(encoding="utf-8"))
+        git = {"commit": bm["git_commit"], "dirty": bm["git_dirty"], "source": "bundle",
+               "bundle_manifest_sha256": sha256_file(args.bundle_manifest)}
+    else:
+        git = git_info(REPO_ROOT)
+    fetch = (local_mirror_fetcher(args.local_mirror) if args.local_mirror
+             else hf_fetcher(cfg.data.hf_repo_id, cfg.data.hf_revision, args.hf_cache_dir))
+    data = run(cfg, args.data_dir, args.out_dir, args.device, fetch, git, overlays=overlays)
+    print(json.dumps({"run": data["run_name"], "status": data["status"],
+                      "diagnostics_verdict": data["diagnostics"].get("verdict")}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,469 @@
+"""Strict YAML config loader.
+
+Every field an experiment depends on must be written in the YAML file: this module never fills in
+defaults. Missing fields, unknown fields, wrong types and out-of-range enum values all raise
+``ConfigError`` so that two runs can only differ through their config files.
+
+Overlays (``configs/overlays/*.yaml``) are partial configs merged onto a full one for planned
+variants (quick subset, bf16 on Ampere GPUs, the offline toy backend). An overlay may only change
+fields that already exist; the merged config is validated like any other, the run name gets the
+overlay name as suffix, and ``apply_overlay`` returns a record of what changed for the manifest.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+class ConfigError(ValueError):
+    """Raised when a config file violates the schema."""
+
+
+@dataclass(frozen=True)
+class F:
+    """Field spec: ``kind`` in {int, float, str, bool, list, section}."""
+
+    kind: str
+    nullable: bool = False
+    choices: tuple | None = None  # allowed values (for str) or allowed items (for list)
+    item: str | None = None  # item kind for lists
+    schema: dict | None = None  # nested schema for sections
+    min_len: int = 0  # minimum list length
+    unique: bool = True  # list items must be distinct (off for numeric vectors such as image_std)
+
+
+DTYPES = ("float32", "float16", "bfloat16")
+TASKS = ("caption", "classify", "mcq")
+MCQ_TYPES = (
+    "Anomaly Detection", "Defect Classification", "Defect Localization", "Defect Description",
+    "Defect Analysis", "Object Classification", "Object Structure", "Object Details", "Object Analysis",
+)
+
+RUN = {
+    "name": F("str"),
+    "kind": F("str", choices=("stitch", "linear_probe", "native_vlm")),
+    "backend": F("str", choices=("hf", "tiny_random")),
+    "seed": F("int"),
+    "sanity": F("str", choices=("none", "permuted_captions")),
+    "deviated_from": F("str", nullable=True),
+}
+DATA = {
+    "source": F("str", choices=("mmad",)),
+    "hf_repo_id": F("str"),
+    "hf_revision": F("str"),
+    "annotation_file": F("str"),
+    "annotation_sha256": F("str"),
+    "subset": F("str", choices=("DS-MVTec", "MVTec-AD", "VisA", "MVTec-LOCO", "GoodsAD")),
+    "archive_file": F("str"),
+    "archive_sha256": F("str", nullable=True),
+    "categories": F("list", item="str", min_len=1),
+    "max_images_per_label": F("int", nullable=True),
+    "selection_seed": F("int"),
+    "caption_source": F("str", choices=("ds_captions_xlsx", "mmad_txt")),
+    "caption_file": F("str", nullable=True),
+    "normal_caption": F("str"),
+    "tasks": F("list", item="str", choices=TASKS, min_len=1),
+    "mcq_types": F("list", item="str", choices=MCQ_TYPES),
+}
+SPLIT = {
+    "group_key": F("str", choices=("source_image",)),
+    "ratios": F("section", schema={"train": F("float"), "val": F("float"), "test": F("float")}),
+    "seed": F("int"),
+    "k_shot": F("int", nullable=True),
+}
+VISION = {
+    "family": F("str", choices=("dinov2",)),
+    "model_id": F("str"),
+    "revision": F("str"),
+    "image_size": F("int"),
+    "image_mean": F("list", item="float", min_len=3, unique=False),
+    "image_std": F("list", item="float", min_len=3, unique=False),
+    "resample": F("str", choices=("bicubic", "bilinear")),
+    "keep_cls": F("bool"),
+    "keep_registers": F("bool"),
+    "patch_pool": F("int"),
+    "dtype": F("str", choices=DTYPES),
+}
+PROJECTOR = {
+    "kind": F("str", choices=("mlp2", "linear", "pixel_shuffle_mlp")),
+    "hidden_dim": F("int", nullable=True),
+    "activation": F("str", nullable=True, choices=("gelu",)),
+    "merge_factor": F("int", nullable=True),
+    "pre_norm": F("bool"),
+    "output_norm": F("str", choices=("none", "match_text_rms", "rmsnorm_gate", "layernorm_gate")),
+}
+LLM = {
+    "model_id": F("str"),
+    "revision": F("str"),
+    "load_mode": F("str", choices=("causal_lm", "vlm_submodule")),
+    "submodule": F("str", nullable=True),
+    "trust_remote_code": F("bool"),
+    "dtype": F("str", choices=DTYPES),
+    "load_in_4bit": F("bool"),
+    "attn_implementation": F("str", choices=("sdpa", "eager")),
+}
+PROMPT = {
+    "system": F("str"),
+    "caption_question": F("str"),
+    "classify_question": F("str"),
+    "mcq_question": F("str"),
+    "option_format": F("str"),
+}
+CHAT = {
+    "template": F("str"),
+    "image_placeholder": F("str"),
+    "answer_suffix": F("str"),
+    "max_length": F("int"),
+}
+TRAIN = {
+    "epochs": F("int"),
+    "batch_size": F("int"),
+    "grad_accum": F("int"),
+    "lr": F("float"),
+    "weight_decay": F("float"),
+    "warmup_ratio": F("float"),
+    "scheduler": F("str", choices=("cosine", "constant")),
+    "grad_clip": F("float"),
+    "precision": F("str", choices=("fp32", "bf16", "fp16")),
+    "max_overflow_skips": F("int"),
+    "select_by": F("str", choices=("val_loss", "last")),
+    "log_every": F("int"),
+}
+EVAL = {
+    "split": F("str", choices=("test", "val")),
+    "batch_size": F("int"),
+    "gen_batch_size": F("int"),
+    "caption_max_new_tokens": F("int"),
+    "keywords": F("section", schema={
+        "location": F("list", item="str", min_len=1),
+        "morphology": F("list", item="str", min_len=1),
+    }),
+}
+DIAGNOSTICS = {
+    "n_images": F("int"),
+    "swap_modes": F("list", item="str", choices=("normal", "different_label", "random", "zero"), min_len=1),
+    "swap_seed": F("int"),
+    "thresholds": F("section", schema={
+        "norm_ratio_low": F("float"),
+        "norm_ratio_high": F("float"),
+        "collapse_cosine": F("float"),
+        "swap_delta_nll_min": F("float"),
+        "flip_rate_min": F("float"),
+        "probe_good_macro_f1": F("float"),
+        "projector_gap_macro_f1": F("float"),
+    }),
+}
+PROBE = {
+    "kind": F("str", choices=("ridge", "logistic")),
+    "pooling": F("list", item="str", choices=("cls", "mean", "max"), min_len=1),
+    "lambdas": F("list", item="float", min_len=1),
+    "standardize": F("bool"),
+    "std_eps": F("float"),
+    "logistic_max_iter": F("int"),
+    "feature_batch_size": F("int"),
+}
+NATIVE_VLM = {
+    "model_id": F("str"),
+    "revision": F("str"),
+    "dtype": F("str", choices=DTYPES),
+    "min_pixels": F("int"),
+    "max_pixels": F("int"),
+    "attn_implementation": F("str", choices=("sdpa", "eager")),
+}
+TINY = {
+    "vision_hidden": F("int"),
+    "vision_layers": F("int"),
+    "vision_heads": F("int"),
+    "patch_size": F("int"),
+    "num_register_tokens": F("int"),
+    "llm_hidden": F("int"),
+    "llm_layers": F("int"),
+    "llm_heads": F("int"),
+    "llm_kv_heads": F("int"),
+    "llm_intermediate": F("int"),
+}
+
+SECTIONS = {
+    "run": RUN, "data": DATA, "split": SPLIT, "vision": VISION, "projector": PROJECTOR, "llm": LLM,
+    "prompt": PROMPT, "chat": CHAT, "train": TRAIN, "eval": EVAL, "diagnostics": DIAGNOSTICS,
+    "probe": PROBE, "native_vlm": NATIVE_VLM, "tiny": TINY,
+}
+REQUIRED_BY_KIND = {
+    "stitch": ("run", "data", "split", "vision", "projector", "llm", "prompt", "chat", "train", "eval",
+               "diagnostics", "probe"),
+    "linear_probe": ("run", "data", "split", "vision", "probe"),
+    "native_vlm": ("run", "data", "split", "native_vlm", "prompt", "eval"),
+}
+
+
+class Cfg:
+    """Read-only attribute view over a validated nested dict. Missing keys raise AttributeError."""
+
+    def __init__(self, data: dict):
+        object.__setattr__(self, "_data", data)
+
+    def __getattr__(self, key: str) -> Any:
+        data = object.__getattribute__(self, "_data")
+        if key not in data:
+            raise AttributeError(f"config has no field '{key}'")
+        value = data[key]
+        return Cfg(value) if isinstance(value, dict) else value
+
+    def __setattr__(self, key, value):
+        raise AttributeError("Cfg is read-only")
+
+    def __contains__(self, key: str) -> bool:
+        return key in object.__getattribute__(self, "_data")
+
+    def to_dict(self) -> dict:
+        return copy.deepcopy(object.__getattribute__(self, "_data"))
+
+
+def _type_ok(value: Any, kind: str) -> bool:
+    if kind == "int":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "float":  # YAML ints are accepted where floats are expected
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if kind == "str":
+        return isinstance(value, str)
+    if kind == "bool":
+        return isinstance(value, bool)
+    raise ConfigError(f"unknown field kind {kind}")
+
+
+def _check_section(data: Any, schema: dict, path: str) -> dict:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: expected a mapping, got {type(data).__name__}")
+    unknown = sorted(set(data) - set(schema))
+    if unknown:
+        raise ConfigError(f"{path}: unknown field(s) {unknown}")
+    missing = sorted(set(schema) - set(data))
+    if missing:
+        raise ConfigError(f"{path}: missing required field(s) {missing}")
+    out = {}
+    for key, spec in schema.items():
+        out[key] = _check_value(data[key], spec, f"{path}.{key}")
+    return out
+
+
+def _check_value(value: Any, spec: F, path: str) -> Any:
+    if value is None:
+        if spec.nullable:
+            return None
+        raise ConfigError(f"{path}: null is not allowed")
+    if spec.kind == "section":
+        return _check_section(value, spec.schema, path)
+    if spec.kind == "list":
+        if not isinstance(value, list):
+            raise ConfigError(f"{path}: expected a list, got {type(value).__name__}")
+        if len(value) < spec.min_len:
+            raise ConfigError(f"{path}: needs at least {spec.min_len} item(s)")
+        for i, item in enumerate(value):
+            if not _type_ok(item, spec.item):
+                raise ConfigError(f"{path}[{i}]: expected {spec.item}, got {item!r}")
+            if spec.choices is not None and item not in spec.choices:
+                raise ConfigError(f"{path}[{i}]: {item!r} not in {list(spec.choices)}")
+        if spec.unique and len(set(map(str, value))) != len(value):
+            raise ConfigError(f"{path}: duplicate items")
+        return [float(v) if spec.item == "float" else v for v in value]
+    if not _type_ok(value, spec.kind):
+        raise ConfigError(f"{path}: expected {spec.kind}, got {value!r}")
+    if spec.choices is not None and value not in spec.choices:
+        raise ConfigError(f"{path}: {value!r} not in {list(spec.choices)}")
+    return float(value) if spec.kind == "float" else value
+
+
+def _cross_checks(c: dict) -> None:
+    run = c["run"]
+    kind = run["kind"]
+    if run["sanity"] == "permuted_captions" and kind != "stitch":
+        raise ConfigError("run.sanity=permuted_captions requires run.kind=stitch")
+    if (run["backend"] == "tiny_random") != ("tiny" in c):
+        raise ConfigError("section 'tiny' must be present exactly when run.backend=tiny_random")
+    if run["backend"] == "tiny_random" and kind == "native_vlm":
+        raise ConfigError("run.backend=tiny_random is not available for native_vlm")
+    if run["deviated_from"] is not None and "deviated" not in run["name"]:
+        raise ConfigError("a run with run.deviated_from set must have 'deviated' in run.name")
+
+    data = c["data"]
+    if data["caption_source"] == "ds_captions_xlsx" and data["caption_file"] is None:
+        raise ConfigError("data.caption_file is required for caption_source=ds_captions_xlsx")
+    if data["caption_source"] == "mmad_txt" and data["caption_file"] is not None:
+        raise ConfigError("data.caption_file must be null for caption_source=mmad_txt")
+    if "mcq" in data["tasks"] and not data["mcq_types"]:
+        raise ConfigError("data.mcq_types must be non-empty when 'mcq' is in data.tasks")
+    if data["max_images_per_label"] is not None and data["max_images_per_label"] < 3:
+        raise ConfigError("data.max_images_per_label must be >= 3 (one group each for train/val/test) or null")
+
+    ratios = c["split"]["ratios"]
+    if any(r <= 0 for r in ratios.values()) or abs(sum(ratios.values()) - 1.0) > 1e-9:
+        raise ConfigError(f"split.ratios must be positive and sum to 1, got {ratios}")
+    if c["split"]["k_shot"] is not None and c["split"]["k_shot"] < 1:
+        raise ConfigError("split.k_shot must be >= 1 or null")
+
+    if "vision" in c:
+        v = c["vision"]
+        if len(v["image_mean"]) != 3 or len(v["image_std"]) != 3:
+            raise ConfigError("vision.image_mean/image_std need exactly 3 values")
+        if v["patch_pool"] < 1:
+            raise ConfigError("vision.patch_pool must be >= 1")
+
+    if "projector" in c:
+        p = c["projector"]
+        if p["kind"] in ("mlp2", "pixel_shuffle_mlp") and (p["hidden_dim"] is None or p["activation"] is None):
+            raise ConfigError(f"projector.kind={p['kind']} needs hidden_dim and activation")
+        if p["kind"] == "linear" and (p["hidden_dim"] is not None or p["activation"] is not None):
+            raise ConfigError("projector.kind=linear needs hidden_dim=null and activation=null")
+        if p["kind"] == "pixel_shuffle_mlp":
+            if p["merge_factor"] is None or p["merge_factor"] < 2:
+                raise ConfigError("projector.kind=pixel_shuffle_mlp needs merge_factor >= 2")
+            v = c["vision"]
+            if v["keep_cls"] or v["keep_registers"] or v["patch_pool"] != 1:
+                raise ConfigError("pixel_shuffle_mlp folds the patch grid only: needs keep_cls=false, "
+                                  "keep_registers=false and patch_pool=1")
+        elif p["merge_factor"] is not None:
+            raise ConfigError("projector.merge_factor must be null unless kind=pixel_shuffle_mlp")
+
+    if "llm" in c:
+        llm = c["llm"]
+        if (llm["load_mode"] == "vlm_submodule") != (llm["submodule"] is not None):
+            raise ConfigError("llm.submodule must be set exactly when llm.load_mode=vlm_submodule")
+        precision_dtype = {"fp32": "float32", "bf16": "bfloat16", "fp16": "float16"}
+        if "train" in c and precision_dtype[c["train"]["precision"]] != llm["dtype"]:
+            raise ConfigError(
+                f"train.precision={c['train']['precision']} does not match llm.dtype={llm['dtype']}")
+        if llm["load_in_4bit"] and run["backend"] != "hf":
+            raise ConfigError("llm.load_in_4bit is only available with run.backend=hf")
+
+    if "chat" in c:
+        ch = c["chat"]
+        if ch["template"].count(ch["image_placeholder"]) != 1:
+            raise ConfigError("chat.template must contain chat.image_placeholder exactly once")
+        for token in ("{system}", "{question}"):
+            if token not in ch["template"]:
+                raise ConfigError(f"chat.template must contain {token}")
+
+    if "prompt" in c:
+        pr = c["prompt"]
+        if "{options}" not in pr["classify_question"]:
+            raise ConfigError("prompt.classify_question must contain {options}")
+        if "{question}" not in pr["mcq_question"] or "{options}" not in pr["mcq_question"]:
+            raise ConfigError("prompt.mcq_question must contain {question} and {options}")
+        if "{letter}" not in pr["option_format"] or "{text}" not in pr["option_format"]:
+            raise ConfigError("prompt.option_format must contain {letter} and {text}")
+
+    if "probe" in c:
+        if any(lam <= 0 for lam in c["probe"]["lambdas"]):
+            raise ConfigError("probe.lambdas must be positive")
+    if "diagnostics" in c:
+        t = c["diagnostics"]["thresholds"]
+        if not 0 < t["norm_ratio_low"] < t["norm_ratio_high"]:
+            raise ConfigError("diagnostics.thresholds needs 0 < norm_ratio_low < norm_ratio_high")
+
+
+def validate_config(raw: dict) -> Cfg:
+    """Validate a raw dict against the schema and return a read-only ``Cfg``."""
+    if not isinstance(raw, dict) or "run" not in raw:
+        raise ConfigError("config must be a mapping with a 'run' section")
+    kind = raw["run"].get("kind") if isinstance(raw["run"], dict) else None
+    if kind not in REQUIRED_BY_KIND:
+        raise ConfigError(f"run.kind must be one of {list(REQUIRED_BY_KIND)}, got {kind!r}")
+    required = set(REQUIRED_BY_KIND[kind])
+    is_tiny = isinstance(raw["run"], dict) and raw["run"].get("backend") == "tiny_random"
+    allowed = required | ({"tiny"} if is_tiny else set())
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ConfigError(f"sections {unknown} are not allowed for run.kind={kind}")
+    missing = sorted(required - set(raw))
+    if missing:
+        raise ConfigError(f"missing section(s) {missing} for run.kind={kind}")
+    checked = {name: _check_section(raw[name], SECTIONS[name], name) for name in raw}
+    _cross_checks(checked)
+    return Cfg(checked)
+
+
+def read_yaml(path: str | Path) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh)
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: expected a YAML mapping")
+    return raw
+
+
+def load_config(path: str | Path) -> Cfg:
+    return validate_config(read_yaml(path))
+
+
+def _merge(base: dict, patch: dict, path: str) -> None:
+    """Recursive in-place merge; every patched key must already exist in ``base``."""
+    for key, value in patch.items():
+        if key not in base:
+            raise ConfigError(f"overlay sets unknown field {path}{key}")
+        if isinstance(base[key], dict) and isinstance(value, dict):
+            _merge(base[key], value, f"{path}{key}.")
+        else:
+            base[key] = copy.deepcopy(value)
+
+
+def apply_overlay(base_raw: dict, overlay_raw: dict, name: str) -> tuple[dict, dict]:
+    """Merge a partial config onto a full one. Returns ``(merged_raw, record)``.
+
+    Sections the base config does not have are skipped (a linear-probe config has no ``llm``),
+    except ``tiny``, which an overlay switching to ``run.backend=tiny_random`` must add. Skipped
+    sections are listed in the record, so nothing is dropped silently. ``run.name`` cannot be
+    overlaid: the merged run is named ``<base name>__<overlay name>``.
+    """
+    if not isinstance(overlay_raw, dict):
+        raise ConfigError(f"overlay {name}: expected a mapping of sections")
+    if "name" in overlay_raw.get("run", {}):
+        raise ConfigError(f"overlay {name}: run.name cannot be overlaid")
+    merged = copy.deepcopy(base_raw)
+    applied, skipped = {}, []
+    for section, patch in overlay_raw.items():
+        if section in merged:
+            if not isinstance(patch, dict):
+                raise ConfigError(f"overlay {name}: section {section} must be a mapping")
+            _merge(merged[section], patch, f"{section}.")
+            applied[section] = copy.deepcopy(patch)
+        elif section == "tiny":
+            merged[section] = copy.deepcopy(patch)
+            applied[section] = copy.deepcopy(patch)
+        else:
+            skipped.append(section)
+    merged["run"]["name"] = f"{base_raw['run']['name']}__{name}"
+    return merged, {"name": name, "applied": applied, "skipped_sections": skipped}
+
+
+def load_config_with_overlays(path: str | Path, overlay_paths=()) -> tuple[Cfg, list[dict]]:
+    """Base config + overlays applied in order. Returns the validated config and one record per
+    overlay (path, file SHA256 and the fields it set) for ``run_manifest.json``."""
+    raw = read_yaml(path)
+    records = []
+    for op in overlay_paths:
+        op = Path(op)
+        raw, record = apply_overlay(raw, read_yaml(op), op.stem)
+        record.update(path=op.as_posix(), sha256=hashlib.sha256(op.read_bytes()).hexdigest())
+        records.append(record)
+    return validate_config(raw), records
+
+
+def config_sha256(cfg: Cfg | dict) -> str:
+    """SHA256 of the canonical JSON form; identical configs hash identically regardless of key order."""
+    data = cfg.to_dict() if isinstance(cfg, Cfg) else cfg
+    blob = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def data_signature(cfg: Cfg) -> str:
+    """Hash of the fields that decide which files are downloaded (used as the data cache key)."""
+    d = cfg.data.to_dict()
+    keys = ("source", "hf_repo_id", "hf_revision", "annotation_file", "annotation_sha256", "subset",
+            "archive_file", "archive_sha256", "categories", "max_images_per_label", "selection_seed", "caption_source",
+            "caption_file", "normal_caption")
+    return config_sha256({k: d[k] for k in keys})[:16]

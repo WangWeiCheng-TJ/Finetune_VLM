@@ -1,0 +1,131 @@
+"""Run self-accounting (``run_manifest.json``).
+
+A manifest records what a run actually used and processed: the full config, model ids and
+revisions, git commit, artifact SHA256s, the freeze audit of the frozen backbones, expected vs.
+actual sample counts and every deviation from the original config. Count mismatches raise
+immediately instead of being written down as a warning.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import platform
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+MANIFEST_VERSION = 1
+REQUIRED_FIELDS = ("manifest_version", "run_name", "run_kind", "status", "error", "config", "config_sha256", "git",
+                   "environment", "overlays", "data", "models", "counts", "artifacts", "freeze_audit", "metrics",
+                   "diagnostics", "deviations", "started_at", "finished_at")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: str | Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def git_info(repo_root: str | Path) -> dict:
+    """Commit hash and dirty flag of ``repo_root``; raises if it is not a git work tree."""
+    root = str(repo_root)
+    commit = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True)
+    if commit.returncode != 0:
+        raise RuntimeError(f"git rev-parse failed in {root}: {commit.stderr.strip()}")
+    status = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True,
+                            check=True)
+    return {"commit": commit.stdout.strip(), "dirty": bool(status.stdout.strip()), "source": "git"}
+
+
+def environment_info() -> dict:
+    import torch
+
+    info = {"python": sys.version.split()[0], "platform": platform.platform(), "torch": torch.__version__,
+            "cuda_available": torch.cuda.is_available()}
+    if torch.cuda.is_available():
+        info["gpu"] = torch.cuda.get_device_name(0)
+    try:
+        import transformers
+        info["transformers"] = transformers.__version__
+    except ImportError:  # the linear-probe-only path does not need transformers
+        info["transformers"] = None
+    return info
+
+
+class RunManifest:
+    """Accumulates run facts and writes them as JSON."""
+
+    def __init__(self, run_name: str, run_kind: str, config: dict, config_sha256: str, git: dict):
+        self.data: dict[str, Any] = {
+            "manifest_version": MANIFEST_VERSION, "run_name": run_name, "run_kind": run_kind, "status": "running",
+            "error": None, "config": config, "config_sha256": config_sha256, "git": git,
+            "environment": environment_info(), "overlays": [], "data": {}, "models": {}, "counts": {}, "artifacts": {},
+            "freeze_audit": {}, "metrics": {}, "diagnostics": {}, "deviations": [], "started_at": now_iso(),
+            "finished_at": None,
+        }
+
+    def record_count(self, name: str, expected: int, actual: int) -> None:
+        """Store a sample count and fail the run if the two numbers differ."""
+        self.data["counts"][name] = {"expected": int(expected), "actual": int(actual)}
+        if int(expected) != int(actual):
+            raise AssertionError(f"sample count mismatch for '{name}': expected {expected}, got {actual}")
+
+    def add_artifact(self, name: str, path: str | Path, run_dir: str | Path) -> str:
+        digest = sha256_file(path)
+        rel = Path(path).resolve().relative_to(Path(run_dir).resolve()).as_posix()
+        self.data["artifacts"][name] = {"path": rel, "sha256": digest, "bytes": Path(path).stat().st_size}
+        return digest
+
+    def add_deviation(self, text: str) -> None:
+        self.data["deviations"].append(text)
+
+    def set(self, key: str, value: Any) -> None:
+        if key not in self.data:
+            raise KeyError(f"unknown manifest field '{key}'")
+        self.data[key] = value
+
+    def finish(self, status: str) -> None:
+        self.data["status"] = status
+        self.data["finished_at"] = now_iso()
+
+    def write(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
+    """Re-check a finished manifest against the files next to it. Returns a list of problems."""
+    problems = []
+    missing = [f for f in REQUIRED_FIELDS if f not in manifest]
+    if missing:
+        return [f"missing fields {missing}"]
+    if manifest["status"] != "completed":
+        problems.append(f"status is {manifest['status']!r}")
+    for name, c in manifest["counts"].items():
+        if c["expected"] != c["actual"]:
+            problems.append(f"count '{name}': expected {c['expected']} != actual {c['actual']}")
+    for name, art in manifest["artifacts"].items():
+        path = Path(run_dir) / art["path"]
+        if not path.exists():
+            problems.append(f"artifact '{name}' missing at {path}")
+        elif sha256_file(path) != art["sha256"]:
+            problems.append(f"artifact '{name}' SHA256 mismatch")
+    audit = manifest["freeze_audit"]
+    if manifest["run_kind"] == "stitch":
+        if not audit or not audit.get("passed"):
+            problems.append("freeze audit missing or failed")
+        elif (audit["vision_sha256_before"] != audit["vision_sha256_after"]
+              or audit["llm_sha256_before"] != audit["llm_sha256_after"]):
+            problems.append("freeze audit digests differ before/after training")
+    return problems

@@ -1,0 +1,65 @@
+# Finetune_VLM：凍結DINOv2 + 2層MLP Projector + 凍結LLM的工業瑕疵描述PoC
+
+把預訓練DINOv2的patch特徵經一顆可訓練的2層MLP接進凍結的Qwen2.5-1.5B，在MMAD的DS-MVTec子集上回答缺陷類型、位置與外觀，並用三組診斷器定位卡在哪一段：Norm/Cosine坍縮、Image-Swap敏感度、DINOv2 linear probe上界。
+
+- 文獻與動機：`docs/literature_review.md`
+- 1頁規格(含最簡Baseline、反面證據、Kill Shot)：`docs/research_brief.md`
+- 架構、Tensor shape契約與判讀規則：`.staging/design_brief.md`
+
+## 1. 本地跑測試
+
+```powershell
+$env:KMP_DUPLICATE_LIB_OK="TRUE"
+D:\Program\envs\pytorch\python.exe -m pytest tests/ -v
+```
+
+全部在CPU上用tiny random模型與合成MMAD fixture跑完，約1分鐘，不下載任何權重。任何warning都算失敗(`pytest.ini`)。
+
+## 2. 打包上傳
+
+```powershell
+git status   # 必須乾淨，pack_for_colab.py會拒絕dirty tree
+D:\Program\envs\pytorch\python.exe colab/pack_for_colab.py --out-dir dist --drive-dir "G:/My Drive/finetune_vlm/bundles"
+```
+
+zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.json`(git commit、每個檔案的SHA256)。沒裝Google Drive for Desktop就手動把zip傳到`MyDrive/finetune_vlm/bundles/`。
+
+## 3. Colab執行
+
+上傳`colab/run_colab_gpu.ipynb`，runtime選GPU，Run all：
+
+1. 偵測GPU：T4用config預設的fp16 + SDPA；compute capability≥8.0(L4/A100)自動加`configs/overlays/bf16.yaml`。
+2. 掛載Drive、解壓最新bundle、逐檔驗SHA256、安裝`requirements.txt`。
+3. Toy preflight約1分鐘，失敗就停。
+4. 下載MMAD的DS-MVTec(釘HF commit、比對SHA256)快取到`MyDrive/finetune_vlm/data`，再複製到本機SSD。
+5. 依序跑linear probe上界、主實驗、1層Linear消融、permuted sanity，每組一個subprocess。
+6. 顯示`session_summary.md`與各run的批次異常摘要，整個session壓成`runs/<session>.zip`存回Drive。
+
+`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線、518px pixel-shuffle與norm-gate三組。
+
+## 4. 拉回與報告
+
+```powershell
+D:\Program\envs\pytorch\python.exe colab/pull_from_colab.py --src "G:/My Drive/finetune_vlm/runs/<session>.zip" --dest results
+```
+
+逐run重驗`run_manifest.json`(狀態、樣本數expected=actual、artifact SHA256、雙端凍結稽核)，寫出`results/<session>/results_summary.md`；任何一項不符就exit 1並列出問題。
+
+## Config與overlay
+
+| 檔案 | 內容 |
+| :--- | :--- |
+| `configs/stitch_dinov2_mlp_qwen.yaml` | 主實驗：DINOv2-with-registers-base(224px，256個patch token) + 2層MLP + Qwen2.5-1.5B-Instruct |
+| `configs/stitch_dinov2_linear_ablation.yaml` | 只把Projector換成1層Linear |
+| `configs/sanity_permuted_captions.yaml` | 只打亂train的圖文配對，預期swap ΔNLL≈0、分類掉到多數類 |
+| `configs/baseline_dinov2_linear_probe.yaml` | 同一顆凍結DINOv2的closed-form ridge probe與kNN caption檢索 |
+| `configs/baseline_native_vlm_zero.yaml` | 不訓練的Qwen2.5-VL-3B-Instruct |
+| `configs/stitch_dinov2_pixelshuffle_hires.yaml` | 518px + 2×2 pixel shuffle(1369→361個token) |
+| `configs/stitch_dinov2_mlp_normgate.yaml` | Projector輸出RMSNorm + 可學習gate，初值對齊LLM詞表RMS |
+| `configs/overlays/*.yaml` | 計畫中的變體(`quick_subset`、`bf16`、`toy_tiny`)；run名稱帶overlay後綴，改動列進`deviations` |
+
+## 規則
+
+- 影響結果的參數全在`configs/*.yaml`，`src/config.py`不補預設值，缺欄位、多欄位、型別錯都直接報錯。
+- 只有`projector.*`可訓練；DINOv2與LLM的每個tensor在訓練前後做SHA256比對，任一位元改變就讓run失敗。
+- 卡住的run整個跳過並在`colab_session.json`記原因；不在run內跳樣本，也不用try/except吞錯。實際處理樣本數與預期不符就assert失敗。

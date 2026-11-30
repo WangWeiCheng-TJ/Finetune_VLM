@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+# 打包與實驗產出不進repo(pack_for_colab.py要求working tree乾淨)
+dist/
+results/
+runs/
+*.zip
+*.pt
+*.npz
+# wave runner的串流log在session進行中持續寫入
+*.log

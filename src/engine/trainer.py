@@ -1,0 +1,166 @@
+"""Projector-only training loop.
+
+Guards (all raise, none are logged-and-continued):
+- the trainable set must be exactly ``projector.*``, checked before training and again at every
+  optimizer step (a layer unfrozen mid-run stops the run at that step);
+- the optimizer may only hold projector parameters; frozen modules must never receive ``.grad``;
+- a non-finite (unscaled) loss stops the run at that step;
+- projector weights must stay finite after every optimizer step;
+- fp16 uses dynamic loss scaling (``GradScaler``): an overflowing *scaled* gradient makes the scaler
+  skip that step by design; skips are counted and the run stops once ``train.max_overflow_skips``
+  is exceeded;
+- per-tensor SHA256 digests of the vision encoder and the LLM are taken before and after training
+  and must be identical; a mismatch names the tensors that changed.
+"""
+from __future__ import annotations
+
+import copy
+import math
+from functools import partial
+
+import torch
+from torch.utils.data import DataLoader
+
+from src.data.defect_dataset import collate
+from src.models.freeze_guard import (assert_no_frozen_grads, assert_optimizer_params, assert_trainable_exact,
+                                     assert_unchanged, fingerprint, tensor_fingerprints)
+from src.utils.manifest import sha256_file
+
+
+def lr_lambda(step: int, total: int, warmup: int, scheduler: str) -> float:
+    """LR multiplier: linear warmup over ``warmup`` steps, then constant or cosine decay to 0 at ``total``."""
+    if warmup and step < warmup:
+        return (step + 1) / warmup
+    if scheduler == "constant":
+        return 1.0
+    progress = (step - warmup) / max(1, total - warmup)
+    return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+
+@torch.no_grad()
+def mean_answer_nll(model, loader: DataLoader) -> tuple[float, int]:
+    """Token-weighted mean NLL over a loader and the number of samples seen."""
+    total, tokens, n = 0.0, 0, 0
+    for batch in loader:
+        sums, counts = model.answer_nll(batch)
+        total += float(sums.sum())
+        tokens += int(counts.sum())
+        n += len(batch["samples"])
+    return total / tokens, n
+
+
+def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed: int, log=print) -> dict:
+    """Train ``model.projector`` in place. Returns history, per-step log, sample counts and the freeze audit.
+
+    One optimizer step = ``train.grad_accum`` micro-batches (the last step of an epoch may use fewer).
+    Model selection: ``select_by=val_loss`` restores the projector state of the epoch with the lowest
+    validation answer NLL; ``last`` keeps the final state. Test data never enters this function.
+    """
+    precision = train_cfg.precision
+    # including_emulation=False: a T4 "supports" bf16 only through slow emulation, which must not pass
+    if precision == "bf16" and model.device.type == "cuda" and not torch.cuda.is_bf16_supported(
+            including_emulation=False):
+        raise RuntimeError("train.precision=bf16 but this GPU has no native bf16 (e.g. T4); use fp16")
+    assert_trainable_exact(model, "projector.")
+    digests_before = {"vision": tensor_fingerprints(model.vision), "llm": tensor_fingerprints(model.llm)}
+
+    gen = torch.Generator().manual_seed(seed)
+    col = partial(collate, pad_token_id=pad_token_id, padding_side="right")
+    train_loader = DataLoader(train_ds, batch_size=train_cfg.batch_size, shuffle=True, generator=gen, collate_fn=col)
+    val_loader = DataLoader(val_ds, batch_size=train_cfg.batch_size, shuffle=False, collate_fn=col)
+
+    opt = torch.optim.AdamW(model.projector.parameters(), lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
+    assert_optimizer_params(opt, model.projector)
+    steps_per_epoch = math.ceil(len(train_loader) / train_cfg.grad_accum)
+    total_steps = steps_per_epoch * train_cfg.epochs
+    warmup = int(train_cfg.warmup_ratio * total_steps)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, partial(lr_lambda, total=total_steps, warmup=warmup, scheduler=train_cfg.scheduler))
+    scaler = torch.amp.GradScaler(model.device.type, enabled=precision == "fp16")
+
+    history, step_log, best_val, best_state, overflow_skips, step = [], [], math.inf, None, 0, 0
+    samples_per_epoch = []
+    for epoch in range(train_cfg.epochs):
+        model.train()  # projector only; StitchedVLM.train keeps both frozen ends in eval mode
+        seen, micro, running, window = 0, 0, 0.0, []
+        opt.zero_grad(set_to_none=True)
+        for batch in train_loader:
+            loss = model.loss(batch)  # token-mean answer NLL of this micro-batch, fp32
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"non-finite loss {float(loss)} at epoch {epoch} step {step}")
+            scaler.scale(loss / train_cfg.grad_accum).backward()
+            seen += len(batch["samples"])
+            micro += 1
+            running += float(loss)
+            window.append(float(loss))
+            last = seen == len(train_ds)
+            if micro % train_cfg.grad_accum == 0 or last:
+                assert_trainable_exact(model, "projector.")
+                assert_no_frozen_grads(model.vision, "vision")
+                assert_no_frozen_grads(model.llm, "llm")
+                scaler.unscale_(opt)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.projector.parameters(), train_cfg.grad_clip))
+                scale_before = scaler.get_scale() if scaler.is_enabled() else None
+                lr_used = sched.get_last_lr()[0]
+                scaler.step(opt)
+                scaler.update()
+                skipped = scaler.is_enabled() and scaler.get_scale() < scale_before
+                if skipped:
+                    overflow_skips += 1  # the scaler skipped this step and lowered the scale
+                    if overflow_skips > train_cfg.max_overflow_skips:
+                        raise FloatingPointError(f"{overflow_skips} fp16 overflow skips > train.max_overflow_skips")
+                else:
+                    sched.step()
+                opt.zero_grad(set_to_none=True)
+                bad = [n for n, p in model.projector.named_parameters() if not torch.isfinite(p).all()]
+                if bad:
+                    raise FloatingPointError(f"non-finite projector weights {bad} after step {step}")
+                step += 1
+                step_log.append({"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
+                                 "grad_norm": grad_norm if math.isfinite(grad_norm) else None,  # inf on fp16 overflow
+                                 "skipped": bool(skipped)})
+                window = []
+                if step % train_cfg.log_every == 0:
+                    log(f"epoch {epoch} step {step}/{total_steps} loss {running / micro:.4f} lr {lr_used:.2e}")
+        if seen != len(train_ds):
+            raise AssertionError(f"epoch {epoch} saw {seen} samples, dataset has {len(train_ds)}")
+        samples_per_epoch.append(seen)
+        model.eval()
+        val_nll, val_seen = mean_answer_nll(model, val_loader)
+        if val_seen != len(val_ds):
+            raise AssertionError(f"validation saw {val_seen} samples, dataset has {len(val_ds)}")
+        if not math.isfinite(val_nll):
+            raise FloatingPointError(f"non-finite validation NLL {val_nll} after epoch {epoch}")
+        history.append({"epoch": epoch, "train_loss_mean": running / max(1, micro), "val_nll": val_nll,
+                        "optimizer_steps": step})
+        log(f"epoch {epoch} done: train {running / max(1, micro):.4f} val {val_nll:.4f}")
+        if train_cfg.select_by == "val_loss" and val_nll < best_val:
+            best_val, best_state = val_nll, copy.deepcopy(model.projector.state_dict())
+    if train_cfg.select_by == "val_loss":
+        model.projector.load_state_dict(best_state)
+    digests_after = {"vision": tensor_fingerprints(model.vision), "llm": tensor_fingerprints(model.llm)}
+    assert_unchanged(digests_before["vision"], digests_after["vision"], "vision")
+    assert_unchanged(digests_before["llm"], digests_after["llm"], "llm")
+    fp = {f"{side}_sha256_{when}": fingerprint(None, d[side])
+          for when, d in (("before", digests_before), ("after", digests_after)) for side in ("vision", "llm")}
+    return {"history": history, "step_log": step_log, "optimizer_steps": step, "overflow_skips": overflow_skips,
+            "samples_per_epoch": samples_per_epoch, "best_val_nll": best_val if best_state is not None else None,
+            "freeze_audit": {**fp, "n_vision_tensors": len(digests_after["vision"]),
+                             "n_llm_tensors": len(digests_after["llm"]), "passed": True}}
+
+
+def save_projector(projector, path, meta: dict) -> str:
+    """Save only the projector (a few MB) with its construction metadata; returns the file SHA256."""
+    state = {k: v.detach().cpu() for k, v in projector.state_dict().items()}
+    torch.save({"state_dict": state, "meta": meta}, path)
+    return sha256_file(path)
+
+
+def load_projector(projector, path, expected_sha256: str) -> dict:
+    """Load a projector checkpoint after checking its SHA256 (``weights_only`` unpickling)."""
+    actual = sha256_file(path)
+    if actual != expected_sha256:
+        raise ValueError(f"projector checkpoint SHA256 {actual} != expected {expected_sha256}")
+    blob = torch.load(path, map_location="cpu", weights_only=True)
+    projector.load_state_dict(blob["state_dict"])
+    return blob["meta"]
