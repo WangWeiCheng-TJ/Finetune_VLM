@@ -144,12 +144,26 @@ def test_heatmap_tool_on_the_toy_backend(toy_session):
     assert stats["summary"]["knn_to_normal"]["mean_auroc"] >= 0.9
 
 
+def test_heatmap_memory_bank_ignores_the_sanity_permutation(toy_session, tmp_path):
+    root, toy, _ = toy_session
+    common = ["--overlay", str(TOY_OVERLAY), "--data-dir", str(root / "data"), "--n-images", "4", "--device", "cpu",
+              "--local-mirror", str(toy["annotation"].parent)]
+    a = pdg.main(["heatmap", "--config", str(CONFIGS / "stitch_dinov2_mlp_qwen.yaml"), "--out-dir", str(tmp_path / "a"),
+                  *common])
+    b = pdg.main(["heatmap", "--config", str(CONFIGS / "sanity_permuted_captions.yaml"), "--out-dir",
+                  str(tmp_path / "b"), *common])
+    assert a == b == 0
+    ja = json.loads((tmp_path / "a" / "heatmap_stitch_dinov2_mlp_qwen__toy_tiny.json").read_text(encoding="utf-8"))
+    jb = json.loads((tmp_path / "b" / "heatmap_sanity_permuted_captions__toy_tiny.json").read_text(encoding="utf-8"))
+    assert ja["summary"] == jb["summary"] and ja["per_image"] == jb["per_image"]
+
+
 def test_mask_contour_is_drawn_where_the_mask_is(toy_session):
     """Regression: contour() with an image extent once drew the GT outline upside down."""
     root, toy, _ = toy_session
     cfg, _ = load_config_with_overlays(CONFIGS / "stitch_dinov2_mlp_qwen.yaml", [TOY_OVERLAY])
     records, _ = pipeline_mod.prepare_dataset(cfg, root / "data", toy_fetcher(toy))
-    splits = pipeline_mod.make_splits(cfg, records)
+    splits = pipeline_mod.group_split(records, cfg.split.ratios.to_dict(), cfg.split.seed)
     rows, stats = pdg.heatmaps(cfg, records, splits, pipeline_mod.dataset_dir(cfg, root / "data"), "cpu", 4)
     fig = pdg.plot_heatmaps(rows, stats, cfg, "t")
     for r, axrow in zip(rows, np.array(fig.axes).reshape(len(rows), 4)):

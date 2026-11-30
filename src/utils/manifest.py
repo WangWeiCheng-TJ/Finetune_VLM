@@ -23,10 +23,12 @@ REQUIRED_FIELDS = ("manifest_version", "run_name", "run_kind", "status", "error"
 
 
 def sha256_bytes(data: bytes) -> str:
+    """Hex SHA256 of a byte string."""
     return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: str | Path, chunk: int = 1 << 20) -> str:
+    """Hex SHA256 of a file, read in 1 MiB chunks (works for the 1.66 GB archive)."""
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(chunk), b""):
@@ -35,6 +37,7 @@ def sha256_file(path: str | Path, chunk: int = 1 << 20) -> str:
 
 
 def now_iso() -> str:
+    """UTC timestamp, second precision."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
@@ -50,6 +53,7 @@ def git_info(repo_root: str | Path) -> dict:
 
 
 def environment_info() -> dict:
+    """Python / torch / transformers versions and the GPU name, as actually used by this run."""
     import torch
 
     info = {"python": sys.version.split()[0], "platform": platform.platform(), "torch": torch.__version__,
@@ -83,6 +87,7 @@ class RunManifest:
             raise AssertionError(f"sample count mismatch for '{name}': expected {expected}, got {actual}")
 
     def add_artifact(self, name: str, path: str | Path, run_dir: str | Path) -> str:
+        """Record a file (path relative to the run folder, SHA256, size); returns the digest."""
         digest = sha256_file(path)
         rel = Path(path).resolve().relative_to(Path(run_dir).resolve()).as_posix()
         self.data["artifacts"][name] = {"path": rel, "sha256": digest, "bytes": Path(path).stat().st_size}
@@ -92,6 +97,7 @@ class RunManifest:
         self.data["deviations"].append(text)
 
     def set(self, key: str, value: Any) -> None:
+        """Set one top-level field; unknown field names raise (no typo creates a new key)."""
         if key not in self.data:
             raise KeyError(f"unknown manifest field '{key}'")
         self.data[key] = value

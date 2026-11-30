@@ -35,6 +35,7 @@ _WORD = re.compile(r"[a-z0-9]+")
 
 
 def words(text: str) -> list[str]:
+    """Lower-cased ``[a-z0-9]+`` tokens; the single tokenisation shared by every text metric."""
     return _WORD.findall(text.lower())
 
 
@@ -43,6 +44,8 @@ def _ngrams(tokens: list[str], n: int) -> Counter:
 
 
 def corpus_bleu4(hyps: list[str], refs: list[str]) -> float:
+    """Corpus BLEU-4 = BP * exp(mean_n log p_n), p_n = clipped n-gram matches / hypothesis n-grams
+    summed over the corpus, BP = exp(1 - ref_len / hyp_len) when hyp_len <= ref_len."""
     if len(hyps) != len(refs) or not hyps:
         raise ValueError("BLEU needs equally long, non-empty hypothesis and reference lists")
     clipped, totals = [0] * 4, [0] * 4
@@ -62,6 +65,7 @@ def corpus_bleu4(hyps: list[str], refs: list[str]) -> float:
 
 
 def _lcs(a: list[str], b: list[str]) -> int:
+    """Longest common subsequence length, O(len(a) * len(b)) dynamic programming with one row."""
     prev = [0] * (len(b) + 1)
     for x in a:
         cur = [0]
@@ -72,6 +76,7 @@ def _lcs(a: list[str], b: list[str]) -> int:
 
 
 def rouge_l_f1(hyp: str, ref: str) -> float:
+    """ROUGE-L F1: P = LCS / |hyp|, R = LCS / |ref|, F1 = 2PR / (P + R); 0 for empty text."""
     ht, rt = words(hyp), words(ref)
     if not ht or not rt:
         return 0.0
@@ -83,6 +88,8 @@ def rouge_l_f1(hyp: str, ref: str) -> float:
 
 
 def keyword_hits(hyps: list[str], refs: list[str], keywords: list[str]) -> dict:
+    """Keyword recall (reference keywords found in the hypothesis) and precision, pooled over pairs.
+    Keywords come from the config, never from caption statistics."""
     vocab = {k.lower() for k in keywords}
     bad = [k for k in vocab if not _WORD.fullmatch(k)]
     if bad:
@@ -121,6 +128,7 @@ def macro_f1(y_true: list[str], y_pred: list[str], labels: list[str]) -> float:
 
 
 def accuracy(y_true: list, y_pred: list) -> float:
+    """Fraction of exact matches."""
     if len(y_true) != len(y_pred) or not y_true:
         raise ValueError("accuracy needs equally long, non-empty lists")
     return sum(t == p for t, p in zip(y_true, y_pred)) / len(y_true)
@@ -138,12 +146,14 @@ class StitchedScorer:
         self.stop_id = stop[0]
 
     def loader(self, samples: list[dict], with_answer: bool, padding_side: str, batch_size: int) -> DataLoader:
+        """Ordered loader; right padding for scoring, left padding for generation."""
         return DataLoader(self.make_dataset(samples, with_answer), batch_size=batch_size, shuffle=False,
                           collate_fn=partial(collate, pad_token_id=self.tokenizer.pad_token_id,
                                              padding_side=padding_side))
 
     @torch.no_grad()
     def letter_scores(self, samples: list[dict], visual_override: str | None = None) -> dict[str, dict]:
+        """sample_id -> {letter: log p(letter | image, prompt)} over that sample's option letters only."""
         out = {}
         for batch in self.loader(samples, False, "right", self.cfg.batch_size):
             logp = self.model.next_token_logprobs(batch, visual_override)
@@ -153,6 +163,7 @@ class StitchedScorer:
 
     @torch.no_grad()
     def generate(self, samples: list[dict]) -> dict[str, str]:
+        """sample_id -> greedy caption (special tokens removed)."""
         out = {}
         for batch in self.loader(samples, False, "left", self.cfg.gen_batch_size):
             new = self.model.generate(batch, self.cfg.caption_max_new_tokens, self.stop_id, self.tokenizer.pad_token_id)
@@ -185,6 +196,7 @@ class NativeVLMScorer:
         self.letter_ids = dict(zip(LETTERS, letter_token_ids(processor.tokenizer, LETTERS)))
 
     def _inputs(self, s: dict):
+        """The VLM's own chat template + processor on one image (no shared batching with the stitched model)."""
         from PIL import Image
 
         messages = [{"role": "system", "content": [{"type": "text", "text": self.system}]},
@@ -222,6 +234,7 @@ class NativeVLMScorer:
 
 
 def load_native_vlm(cfg, device: str):
+    """Complete pretrained VLM (e.g. Qwen2.5-VL-3B-Instruct) in eval mode, with its processor."""
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     n = cfg.native_vlm

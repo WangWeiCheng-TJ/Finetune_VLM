@@ -39,12 +39,20 @@ def label_space(records: list[dict]) -> dict[str, list[str]]:
 
 
 def format_options(options: dict[str, str], option_format: str) -> str:
+    """{"A": "Yes.", "B": "No."} -> "A. Yes.\nB. No." with ``prompt.option_format``."""
     return "\n".join(option_format.format(letter=k, text=v) for k, v in options.items())
 
 
 def build_task_samples(records: list[dict], tasks: list[str], mcq_types: list[str], prompt: Cfg,
                        space: dict[str, list[str]], seed: int) -> list[dict]:
-    """Expand image records into caption / classify / mcq samples (deterministic order)."""
+    """Expand image records into caption / classify / mcq samples (deterministic order).
+
+    caption : answer = the record's caption.
+    classify: options = every defect label of the record's category (incl. ``good``), shuffled per image
+              with a seed derived from ``seed`` and the sample id, so a letter never encodes a label.
+    mcq     : MMAD's own questions, filtered to ``mcq_types``, in MMAD's option order.
+    Every sample keeps ``record_id`` / ``image_relpath`` so all tasks of one image move together.
+    """
     samples = []
     for r in records:
         base = {"record_id": r["sample_id"], "image_relpath": r["image_relpath"], "label": r["label"],
@@ -140,6 +148,7 @@ class DefectDataset(Dataset):
         return len(self.samples)
 
     def encode_sample(self, s: dict) -> dict:
+        """Token ids / labels / mask of one sample (no image I/O); used for the up-front length check."""
         return encode(self.tokenizer, self.system, s["question"], s["answer"] if self.with_answer else None,
                       self.chat, self.n_visual)
 
@@ -166,6 +175,7 @@ class ImageRecordDataset(Dataset):
 
 
 def collate_images(items: list[dict]) -> dict:
+    """Image-only batch for feature extraction: pixel_values [B, 3, H, W] and the records."""
     return {"pixel_values": torch.stack([it["pixel_values"] for it in items]), "samples": [it["sample"] for it in items]}
 
 

@@ -45,6 +45,7 @@ SUMMARY_TOP_K = 3  # rows shown per category in batch_summary.md (presentation o
 
 
 def set_seed(seed: int) -> None:
+    """Seed Python, NumPy and torch (CPU and every GPU) with ``run.seed``."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -52,6 +53,7 @@ def set_seed(seed: int) -> None:
 
 
 def flat(d: dict, prefix: str = "") -> dict:
+    """{"a": {"b": 1}} -> {"a.b": 1}."""
     out = {}
     for k, v in d.items():
         key = f"{prefix}{k}"
@@ -60,6 +62,7 @@ def flat(d: dict, prefix: str = "") -> dict:
 
 
 def config_diff(original: dict, current: dict) -> dict:
+    """Dotted field -> {original, current} for every field that differs (written for deviated runs)."""
     a, b = flat(original), flat(current)
     return {k: {"original": a.get(k), "current": b.get(k)} for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)}
 
@@ -113,6 +116,11 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 
 def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest, log):
+    """Train the projector, evaluate on ``eval.split``, run the three diagnostics, record everything.
+
+    Order matters: all sequences are length-checked before training; diagnostics and the probe use the
+    trained projector and the same frozen tower; every count goes through ``manifest.record_count``.
+    """
     model, tokenizer, info = build_stitched_vlm(cfg, device)
     manifest.set("models", info)
     space = label_space(records)
@@ -151,7 +159,7 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
 
     d = cfg.diagnostics
     diag = diagnose_sample_subset(eval_samples, d.n_images, d.swap_seed)
-    first_per_image = list({s["image_relpath"]: s for s in reversed(diag)}.values())
+    first_per_image = list({s["image_relpath"]: s for s in reversed(diag)}.values())  # one prompt per image
     raw, proj, tok_samples, text_norms = collect_tokens(model, scorer.loader(first_per_image, False, "right",
                                                                              cfg.eval.batch_size))
     manifest.record_count("diagnostics_images", len(first_per_image), len(tok_samples))
@@ -185,6 +193,7 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
 
 
 def run_linear_probe(cfg: Cfg, splits, image_root: Path, device: str, manifest: RunManifest):
+    """Probe-only run: frozen tower features -> ridge probe + kNN caption retrieval (no LLM)."""
     tower, n_visual, info = build_vision_tower(cfg, device)
     manifest.set("models", {"vision": info, "n_visual_tokens": n_visual})
     probe = probe_features(tower, cfg, splits, image_root, device, manifest)
@@ -193,6 +202,7 @@ def run_linear_probe(cfg: Cfg, splits, image_root: Path, device: str, manifest: 
 
 
 def run_native(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest):
+    """Untrained native VLM on the same eval samples (same prompts, same letter scoring)."""
     model, processor, info = load_native_vlm(cfg, device)
     manifest.set("models", {"native_vlm": info})
     eval_samples = build_task_samples(splits[cfg.eval.split], list(cfg.data.tasks), list(cfg.data.mcq_types),
@@ -261,6 +271,8 @@ def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """CLI: one config (+ overlays) -> one run folder. Git provenance comes from the bundle manifest on
+    Colab, from ``git`` otherwise."""
     ap = argparse.ArgumentParser(description="Run one experiment config.")
     ap.add_argument("--config", required=True)
     ap.add_argument("--overlay", action="append", default=[], help="partial config merged onto --config (repeatable)")

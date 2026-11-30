@@ -13,6 +13,8 @@ from src.engine.evaluator import words
 
 def summarize_batch(predictions: list[dict], samples: list[dict], location_words: list[str],
                     morphology_words: list[str], top_k: int) -> dict:
+    """category -> images seen, images whose predicted defect type is not ``good``, the predicted type
+    counts, and the ``top_k`` location / morphology keywords of the generated captions."""
     by_id = {s["sample_id"]: s for s in samples}
     cats: dict[str, dict] = defaultdict(lambda: {"images": set(), "flagged": set(), "defect_types": Counter(),
                                                  "locations": Counter(), "morphology": Counter()})
@@ -42,6 +44,7 @@ def summarize_batch(predictions: list[dict], samples: list[dict], location_words
 
 
 def summary_markdown(summary: dict) -> str:
+    """One Markdown table row per category."""
     lines = ["| 類別 | 影像數 | 判定異常 | 異常率 | 預測缺陷分布 | 高頻部位 | 高頻型態 |",
              "| :--- | ---: | ---: | ---: | :--- | :--- | :--- |"]
     for cat, s in summary.items():

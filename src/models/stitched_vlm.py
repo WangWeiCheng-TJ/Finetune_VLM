@@ -3,14 +3,16 @@
 Data path for one batch (main config shapes in brackets)::
 
     pixel_values [B,3,224,224] -> DINOv2 (frozen, no_grad) -> [B, 1+4+256, 768] = [CLS, reg x4, patches]
-      -> token selection + optional patch_pool avg-pool   -> [B, N_vis=256, 768]
-      -> Projector (fp32, the only trainable module)     -> [B, 256, 1536]
+      -> token selection + optional patch_pool avg-pool   -> [B, 256, 768]
+      -> Projector (fp32, the only trainable module)     -> [B, N_vis, 1536]   (N_vis = 256; 361 for the
+         518px pixel-shuffle config, where 37x37 patches fold 2x2 into 19x19 tokens)
       -> masked_scatter into the IMAGE_TOKEN_ID positions of the text embeddings [B, L, 1536]
       -> LLM decoder (frozen) -> hidden [B, L, 1536] -> lm_head only where labels != -100
 
 Two backends: ``hf`` loads public checkpoints by id; ``tiny_random`` builds the same HF classes
 (``Dinov2WithRegistersModel`` / ``Dinov2Model`` and ``Qwen2ForCausalLM``) from tiny configs with a
-character-level ``ToyTokenizer`` so the full pipeline runs offline on CPU (``TinyStitchedStub``).
+character-level ``ToyTokenizer`` (``build_tiny_vision`` / ``build_tiny_llm``), so the whole pipeline
+runs offline on CPU.
 """
 from __future__ import annotations
 
@@ -55,13 +57,14 @@ class VisionTower(nn.Module):
         return hidden[:, 0], hidden[:, 1:n_prefix], hidden[:, n_prefix:], (gh, gw)
 
     def select(self, cls: torch.Tensor, regs: torch.Tensor, patches: torch.Tensor, grid: tuple[int, int]):
+        """[CLS?] + [registers?] + patches (optionally p x p average-pooled on the grid) -> [B, N_tower, D]."""
         if self.patch_pool > 1:
             b, n, d = patches.shape
             gh, gw = grid
             if gh % self.patch_pool or gw % self.patch_pool:
                 raise ValueError(f"patch grid {gh}x{gw} is not divisible by patch_pool={self.patch_pool}")
-            x = patches.transpose(1, 2).reshape(b, d, gh, gw)
-            patches = F.avg_pool2d(x, self.patch_pool).flatten(2).transpose(1, 2)
+            x = patches.transpose(1, 2).reshape(b, d, gh, gw)                    # [B, D, gh, gw], row-major grid
+            patches = F.avg_pool2d(x, self.patch_pool).flatten(2).transpose(1, 2)  # [B, (gh/p)*(gw/p), D]
         parts = ([cls[:, None]] if self.keep_cls else []) + ([regs] if self.keep_registers else []) + [patches]
         return torch.cat(parts, dim=1)
 
@@ -70,6 +73,9 @@ class VisionTower(nn.Module):
 
 
 class StitchedVLM(nn.Module):
+    """Frozen vision tower + trainable projector + frozen causal LM. ``n_visual`` = tokens per image after
+    the projector, i.e. the number of IMAGE_TOKEN_ID slots every input row must contain."""
+
     def __init__(self, vision: VisionTower, projector: Projector, llm: nn.Module, n_visual: int):
         super().__init__()
         self.vision, self.projector, self.llm, self.n_visual = vision, projector, llm, n_visual
@@ -111,10 +117,13 @@ class StitchedVLM(nn.Module):
             raise ValueError(f"each row needs {self.n_visual} image positions, got {counts.tolist()}")
         if tuple(visual.shape[:2]) != (input_ids.shape[0], self.n_visual):
             raise ValueError(f"visual tokens {tuple(visual.shape)} do not match {input_ids.shape[0]}x{self.n_visual}")
-        text = self.llm.get_input_embeddings()(input_ids.masked_fill(mask, 0))
+        text = self.llm.get_input_embeddings()(input_ids.masked_fill(mask, 0))  # [B, L, D]; -200 never hits the table
+        # masked_scatter fills the True positions in row-major order from visual [B, N_vis, D]: row b's k-th image
+        # slot receives visual[b, k]. Gradients flow back to the projector through ``visual``.
         return text.masked_scatter(mask.unsqueeze(-1), visual.to(text.dtype))
 
     def hidden_states(self, batch: dict, visual_override: str | None = None) -> torch.Tensor:
+        """Final decoder hidden states [B, L, D] (right-padded batches: positions 0..len-1 are exact)."""
         input_ids = batch["input_ids"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device)
         embeds = self.splice(input_ids, self.visual_embeds(batch["pixel_values"], visual_override))
@@ -124,8 +133,8 @@ class StitchedVLM(nn.Module):
     def answer_nll(self, batch: dict, visual_override: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-row summed NLL [B] and answer-token counts [B]; lm_head runs only on answer positions."""
         hidden = self.hidden_states(batch, visual_override)
-        targets = batch["labels"].to(self.device)[:, 1:]
-        mask = targets != IGNORE_INDEX
+        targets = batch["labels"].to(self.device)[:, 1:]  # position t predicts token t+1 (HF's internal shift)
+        mask = targets != IGNORE_INDEX                      # answer tokens only; prompt, image and pad are -100
         if not bool(mask.any(dim=1).all()):
             raise ValueError("every row needs at least one answer token")
         logits = self.llm.get_output_embeddings()(hidden[:, :-1][mask]).float()
@@ -135,13 +144,14 @@ class StitchedVLM(nn.Module):
         return sums, mask.sum(dim=1)
 
     def loss(self, batch: dict) -> torch.Tensor:
+        """Token-mean answer NLL over the batch (equals HF's ``labels=`` loss; see the tests)."""
         sums, counts = self.answer_nll(batch)
         return sums.sum() / counts.sum()
 
     def next_token_logprobs(self, batch: dict, visual_override: str | None = None) -> torch.Tensor:
         """log p(first answer token | image, prompt) for prompt-only batches: [B, V]."""
         hidden = self.hidden_states(batch, visual_override)
-        idx = batch["prompt_len"].to(self.device) - 1
+        idx = batch["prompt_len"].to(self.device) - 1  # last prompt position: the one that predicts the answer
         h = hidden[torch.arange(hidden.shape[0], device=self.device), idx]
         return torch.log_softmax(self.llm.get_output_embeddings()(h).float(), dim=-1)
 
@@ -183,6 +193,7 @@ class ToyTokenizer:
         self.vocab_size = len(self.vocab)
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        """Specials are matched first, then one id per printable ASCII character; anything else raises."""
         ids, i = [], 0
         while i < len(text):
             for sp in self.SPECIALS:
@@ -198,6 +209,7 @@ class ToyTokenizer:
         return ids
 
     def decode(self, ids, skip_special_tokens: bool = True) -> str:
+        """Inverse of ``encode``; specials dropped by default."""
         toks = [self.vocab[int(i)] for i in ids]
         if skip_special_tokens:
             toks = [t for t in toks if t not in self.SPECIALS]
@@ -253,6 +265,7 @@ def extract_submodule(model: nn.Module, dotted: str) -> nn.Module:
 
 
 def load_hf_vision(cfg: Cfg, attn_implementation: str | None = None):
+    """Public DINOv2 checkpoint at ``vision.revision`` -> (model, patch size, #registers, provenance)."""
     from transformers import AutoModel
 
     v = cfg.vision
@@ -266,6 +279,7 @@ def load_hf_vision(cfg: Cfg, attn_implementation: str | None = None):
 
 
 def load_hf_llm(cfg: Cfg, device: str):
+    """Causal LM (or the language submodule of a VLM) + tokenizer at ``llm.revision``; 4-bit if configured."""
     from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     m = cfg.llm

@@ -226,6 +226,7 @@ class Cfg:
 
 
 def _type_ok(value: Any, kind: str) -> bool:
+    """Scalar type check; bool is rejected where int/float is expected (YAML ``yes`` must not pass as 1)."""
     if kind == "int":
         return isinstance(value, int) and not isinstance(value, bool)
     if kind == "float":  # YAML ints are accepted where floats are expected
@@ -238,6 +239,7 @@ def _type_ok(value: Any, kind: str) -> bool:
 
 
 def _check_section(data: Any, schema: dict, path: str) -> dict:
+    """Exact key set (no unknown, no missing field), then every value checked against its ``F`` spec."""
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected a mapping, got {type(data).__name__}")
     unknown = sorted(set(data) - set(schema))
@@ -253,6 +255,7 @@ def _check_section(data: Any, schema: dict, path: str) -> dict:
 
 
 def _check_value(value: Any, spec: F, path: str) -> Any:
+    """One field: null only if ``nullable``; lists item by item; floats normalised to ``float``."""
     if value is None:
         if spec.nullable:
             return None
@@ -280,6 +283,7 @@ def _check_value(value: Any, spec: F, path: str) -> Any:
 
 
 def _cross_checks(c: dict) -> None:
+    """Rules that span fields, e.g. ``train.precision`` must match ``llm.dtype``; any violation raises."""
     run = c["run"]
     kind = run["kind"]
     if run["sanity"] == "permuted_captions" and kind != "stitch":
@@ -389,6 +393,7 @@ def validate_config(raw: dict) -> Cfg:
 
 
 def read_yaml(path: str | Path) -> dict:
+    """``yaml.safe_load`` of a file that must contain a mapping."""
     with open(path, encoding="utf-8") as fh:
         raw = yaml.safe_load(fh)
     if not isinstance(raw, dict):
@@ -397,6 +402,7 @@ def read_yaml(path: str | Path) -> dict:
 
 
 def load_config(path: str | Path) -> Cfg:
+    """Read and validate one full config file (no overlays)."""
     return validate_config(read_yaml(path))
 
 

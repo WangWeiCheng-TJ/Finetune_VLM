@@ -53,7 +53,8 @@ def group_split(records: list[dict], ratios: dict, seed: int) -> dict[str, list[
         n = len(groups)
         if n < 3:
             raise ValueError(f"label {lab!r} has {n} group(s); a stratified train/val/test split needs >= 3")
-        random.Random(f"{seed}:{lab}").shuffle(groups)
+        random.Random(f"{seed}:{lab}").shuffle(groups)  # per-label seed: adding a label never reshuffles others
+        # floor() keeps val/test at or below their ratio; max(1, .) guarantees every label is evaluated
         n_val = max(1, math.floor(n * ratios["val"]))
         n_test = max(1, math.floor(n * ratios["test"]))
         n_train = n - n_val - n_test

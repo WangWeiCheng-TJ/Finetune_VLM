@@ -45,6 +45,7 @@ SWAP_MODES = ("normal", "different_label", "random", "zero")
 
 
 def _style() -> None:
+    """Recessive hairline grid, neutral ink for text, 2px lines (dataviz mark specs)."""
     plt.rcParams.update({
         "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
         "axes.edgecolor": GRID, "axes.linewidth": 1.0, "axes.labelcolor": INK_2, "axes.titlecolor": INK,
@@ -76,6 +77,7 @@ def load_session_runs(session_dir: Path) -> tuple[dict, dict[str, dict], dict[st
 
 
 def _count(m: dict, name: str):
+    """Actual sample count recorded under ``name`` in a manifest, or None."""
     c = m.get("counts", {}).get(name)
     return None if c is None else c["actual"]
 
@@ -356,19 +358,24 @@ def plot_heatmaps(rows: list, stats: dict, cfg, title: str):
 
 
 def fmt(x) -> str:
+    """3 decimals, '-' for None."""
     return "-" if x is None else f"{x:.3f}"
 
 
 def heatmap_main(args) -> dict:
     from src.config import load_config_with_overlays
     from src.data.download_mmad import dataset_dir, hf_fetcher, prepare_dataset
-    from src.engine.pipeline import local_mirror_fetcher, make_splits
+    from src.data.split_guard import group_split
+    from src.engine.pipeline import local_mirror_fetcher
 
     cfg, _ = load_config_with_overlays(args.config, args.overlay)
     fetch = (local_mirror_fetcher(args.local_mirror) if args.local_mirror
              else hf_fetcher(cfg.data.hf_repo_id, cfg.data.hf_revision, None))
     records, _ = prepare_dataset(cfg, args.data_dir, fetch)  # reuses the SHA256-checked cache of the runs
-    splits = make_splits(cfg, records)  # the same group split (and seed) as every run of this config
+    # Plain group split: the same test images as every run of this config. k-shot and the sanity-run
+    # permutation only change train, and a permuted "normal" record may carry a defect image, which would
+    # poison the normal-image memory bank.
+    splits = group_split(records, cfg.split.ratios.to_dict(), cfg.split.seed)
     rows, stats = heatmaps(cfg, records, splits, dataset_dir(cfg, args.data_dir), args.device, args.n_images)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)

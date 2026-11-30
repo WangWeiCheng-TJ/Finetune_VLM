@@ -111,6 +111,8 @@ def load_xlsx_captions(blob: bytes) -> dict[str, str]:
 
 
 def _caption_for(key: str, data_cfg: Cfg, xlsx: dict[str, str] | None, zf: zipfile.ZipFile) -> str:
+    """Caption of one query image: the xlsx ``defect description`` (normal images get
+    ``data.normal_caption``) or the image's ``.txt`` from the archive; a missing caption raises."""
     k = parse_key(key)
     if data_cfg.caption_source == "ds_captions_xlsx":
         if k["defect"] == "good":
@@ -224,6 +226,7 @@ def _load_cached(out_dir: Path, sig: str) -> tuple[list[dict], dict]:
 
 
 def dataset_dir(cfg: Cfg, cache_root: str | Path) -> Path:
+    """Cache folder of this config's data slice: ``<cache_root>/<subset>_<data signature>``."""
     return Path(cache_root) / f"{cfg.data.subset}_{data_signature(cfg)}"
 
 

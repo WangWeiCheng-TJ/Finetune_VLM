@@ -28,6 +28,7 @@ SKIP_PARTS = {"__pycache__", ".ipynb_checkpoints"}
 
 
 def collect_files(repo_root: Path) -> list[Path]:
+    """Every file under ``INCLUDE`` except caches; a missing entry raises."""
     files = []
     for item in INCLUDE:
         path = repo_root / item

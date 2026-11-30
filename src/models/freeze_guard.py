@@ -15,6 +15,7 @@ from torch import nn
 
 
 def freeze(module: nn.Module) -> nn.Module:
+    """requires_grad=False on every parameter and eval mode (dropout off)."""
     for p in module.parameters():
         p.requires_grad_(False)
     module.eval()
@@ -22,6 +23,7 @@ def freeze(module: nn.Module) -> nn.Module:
 
 
 def assert_frozen(module: nn.Module, name: str) -> None:
+    """No parameter of ``module`` may require grad."""
     live = [n for n, p in module.named_parameters() if p.requires_grad]
     if live:
         raise AssertionError(f"{name} has {len(live)} parameter(s) with requires_grad=True, e.g. {live[:3]}")
@@ -42,6 +44,7 @@ def assert_trainable_exact(model: nn.Module, prefix: str) -> list[str]:
 
 
 def assert_optimizer_params(optimizer: torch.optim.Optimizer, allowed: nn.Module) -> None:
+    """The optimizer holds exactly the parameters of ``allowed`` (by identity): none outside, none missing."""
     allowed_ids = {id(p) for p in allowed.parameters()}
     opt_ids = [id(p) for g in optimizer.param_groups for p in g["params"]]
     stray = [i for i in opt_ids if i not in allowed_ids]
@@ -52,6 +55,7 @@ def assert_optimizer_params(optimizer: torch.optim.Optimizer, allowed: nn.Module
 
 
 def assert_no_frozen_grads(module: nn.Module, name: str) -> None:
+    """No parameter of a frozen module may hold a ``.grad`` after backward."""
     with_grad = [n for n, p in module.named_parameters() if p.grad is not None]
     if with_grad:
         raise AssertionError(f"{name} accumulated gradients in {with_grad[:3]}")
