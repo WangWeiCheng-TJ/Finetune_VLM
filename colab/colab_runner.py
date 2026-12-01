@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,23 @@ from pathlib import Path
 
 LOG_TAIL_CHARS = 3000
 TOY_OVERLAY = "configs/overlays/toy_tiny.yaml"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _append_event(session_dir: Path, event: str, **fields) -> None:
+    rec = {"timestamp": _now_iso(), "event": event, **fields}
+    with open(session_dir / "session_events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fh.flush()
 
 
 def sha256_file(path: Path) -> str:
@@ -56,7 +74,7 @@ def verify_bundle(code_dir: Path) -> dict:
 
 
 def run_one(cmd: list[str], cwd: Path, log_path: Path) -> int:
-    """Stream the subprocess output to the console and to ``log_path``; return its exit code."""
+    """Stream the subprocess output to the console and to ``log_path`` (flushed per line); return exit code."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "w", encoding="utf-8") as log, subprocess.Popen(
             cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -64,6 +82,7 @@ def run_one(cmd: list[str], cwd: Path, log_path: Path) -> int:
         for line in proc.stdout:
             sys.stdout.write(line)
             log.write(line)
+            log.flush()
         return proc.wait()
 
 
@@ -71,6 +90,36 @@ def zip_session(session_dir: Path) -> Path:
     """``<runs>/<session>.zip`` holding the session folder (relative paths start with the session name)."""
     archive = shutil.make_archive(str(session_dir), "zip", root_dir=session_dir.parent, base_dir=session_dir.name)
     return Path(archive)
+
+
+def _try_load_completed(run_dir: Path, expected_cfg_sha: str, verify_manifest_fn) -> dict | None:
+    """Return the verified manifest if ``run_dir`` already holds a valid completed run for the same config."""
+    manifest_path = run_dir / "run_manifest.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if m.get("status") != "completed" or m.get("config_sha256") != expected_cfg_sha:
+        return None
+    if verify_manifest_fn(m, run_dir):
+        return None
+    return m
+
+
+def _archive_incomplete(session_dir: Path, run_dir: Path) -> Path:
+    """Move an incomplete or failed run folder aside so a resumed retry starts clean without losing logs."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dst_root = session_dir / "aborted"
+    dst_root.mkdir(parents=True, exist_ok=True)
+    dst = dst_root / f"{run_dir.name}_{stamp}"
+    n = 1
+    while dst.exists():
+        dst = dst_root / f"{run_dir.name}_{stamp}_{n}"
+        n += 1
+    shutil.move(str(run_dir), str(dst))
+    return dst
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--overlay", action="append", default=[], help="overlay relative to --code-dir (repeatable)")
     ap.add_argument("--device", required=True, choices=["cuda", "cpu"])
     ap.add_argument("--session", default=None, help="session folder name (default: UTC timestamp)")
+    ap.add_argument("--resume", action="store_true",
+                    help="reuse an existing --session folder, skipping verified completed runs")
     ap.add_argument("--data-dir", default=None, help="dataset cache root (default: <drive-root>/data)")
     ap.add_argument("--hf-cache-dir", default=None)
     ap.add_argument("--local-mirror", default=None)
@@ -89,11 +140,13 @@ def main(argv: list[str] | None = None) -> int:
 
     code_dir, drive_root = Path(args.code_dir).resolve(), Path(args.drive_root)
     bundle = verify_bundle(code_dir)
+    if args.resume and not args.session:
+        raise SystemExit("--resume requires --session")
     session = args.session or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     session_dir = drive_root / "runs" / session
-    session_dir.mkdir(parents=True, exist_ok=False)
+    session_dir.mkdir(parents=True, exist_ok=args.resume)
     sys.path.insert(0, str(code_dir))
-    from src.config import ConfigError, load_config_with_overlays
+    from src.config import ConfigError, config_sha256, load_config_with_overlays
     from src.utils.manifest import verify_manifest
     from src.utils.report import summarize
 
@@ -106,19 +159,52 @@ def main(argv: list[str] | None = None) -> int:
         data_dir = args.data_dir or str(session_dir / "toy_data")  # keep toy data out of the shared cache
 
     runs, manifests, problems = [], {}, {}
+
+    def flush_session(finished: bool = False) -> dict:
+        summary = {"session": session, "bundle_git_commit": bundle["git_commit"],
+                   "bundle_git_dirty": bundle["git_dirty"], "device": args.device, "configs": args.configs,
+                   "overlays": overlays, "toy": args.toy, "resumed": args.resume, "in_progress": not finished,
+                   "runs": runs, "updated_at": _now_iso(),
+                   "finished_at": _now_iso() if finished else None}
+        _atomic_write_text(session_dir / "colab_session.json", json.dumps(summary, indent=2, ensure_ascii=False))
+        _atomic_write_text(session_dir / "session_summary.md", summarize(summary, manifests, problems))
+        return summary
+
+    _append_event(session_dir, "session_start", session=session, resume=args.resume, device=args.device,
+                  configs=args.configs, overlays=overlays, git_commit=bundle["git_commit"])
+    flush_session(finished=False)
+
     for cfg_rel in args.configs:
         entry = {"config": cfg_rel, "run_name": None, "status": None, "returncode": None, "reason": None,
-                 "seconds": None}
+                 "seconds": None, "resumed": False}
         try:
             cfg, _ = load_config_with_overlays(code_dir / cfg_rel, [code_dir / o for o in overlays])
         except (ConfigError, FileNotFoundError) as exc:  # invalid config: the whole run is skipped, reason kept
             entry.update(status="skipped", reason=f"config error: {exc}")
             runs.append(entry)
+            _append_event(session_dir, "run_skipped", config=cfg_rel, reason=entry["reason"])
+            flush_session(finished=False)
             print(f"[skip] {cfg_rel}: {exc}", flush=True)
             continue
         entry["run_name"] = cfg.run.name
+        run_dir = session_dir / cfg.run.name
+        if args.resume and run_dir.exists():
+            existing = _try_load_completed(run_dir, config_sha256(cfg), verify_manifest)
+            if existing is not None:
+                manifests[cfg.run.name] = existing
+                entry.update(status="completed", returncode=0, seconds=0.0, resumed=True)
+                runs.append(entry)
+                _append_event(session_dir, "run_resumed", config=cfg_rel, run_name=cfg.run.name)
+                flush_session(finished=False)
+                print(f"[resume] {cfg.run.name}: already completed and verified, skipping", flush=True)
+                continue
+            archived = _archive_incomplete(session_dir, run_dir)
+            _append_event(session_dir, "run_archived_incomplete", run_name=cfg.run.name,
+                          archived_to=archived.relative_to(session_dir).as_posix())
+            print(f"[resume] {cfg.run.name}: incomplete previous attempt moved to {archived.name}", flush=True)
+
         cmd = [sys.executable, "-m", "src.engine.pipeline", "--config", str(code_dir / cfg_rel),
-               "--data-dir", data_dir, "--out-dir", str(session_dir / cfg.run.name),
+               "--data-dir", data_dir, "--out-dir", str(run_dir),
                "--device", args.device, "--bundle-manifest", str(code_dir / "bundle_manifest.json")]
         for o in overlays:
             cmd += ["--overlay", str(code_dir / o)]
@@ -127,28 +213,31 @@ def main(argv: list[str] | None = None) -> int:
         if mirror:
             cmd += ["--local-mirror", mirror]
         print(f"\n=== {cfg.run.name} ({cfg_rel}) ===", flush=True)
+        _append_event(session_dir, "run_start", config=cfg_rel, run_name=cfg.run.name)
         t0 = time.time()
         log_path = session_dir / "logs" / f"{cfg.run.name}.log"
         rc = run_one(cmd, code_dir, log_path)
         entry.update(returncode=rc, seconds=round(time.time() - t0, 1), status="completed" if rc == 0 else "skipped")
         if rc != 0:
             entry["reason"] = log_path.read_text(encoding="utf-8")[-LOG_TAIL_CHARS:]
+            _append_event(session_dir, "run_skipped", config=cfg_rel, run_name=cfg.run.name, returncode=rc,
+                          seconds=entry["seconds"])
         else:
-            run_dir = session_dir / cfg.run.name
             m = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
             manifests[cfg.run.name] = m
             issues = verify_manifest(m, run_dir)
             if issues:
                 problems[cfg.run.name] = issues
+            _append_event(session_dir, "run_completed", config=cfg_rel, run_name=cfg.run.name,
+                          seconds=entry["seconds"], problems=issues)
         runs.append(entry)
+        flush_session(finished=False)
 
-    summary = {"session": session, "bundle_git_commit": bundle["git_commit"], "bundle_git_dirty": bundle["git_dirty"],
-               "device": args.device, "configs": args.configs, "overlays": overlays, "toy": args.toy, "runs": runs,
-               "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    (session_dir / "colab_session.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    (session_dir / "session_summary.md").write_text(summarize(summary, manifests, problems), encoding="utf-8")
+    flush_session(finished=True)
     archive = zip_session(session_dir)
-    print(json.dumps([{k: r[k] for k in ("run_name", "status", "seconds")} for r in runs], indent=2))
+    _append_event(session_dir, "session_finished", archive=archive.name,
+                  archive_mb=round(archive.stat().st_size / 1e6, 2), n_problems=len(problems))
+    print(json.dumps([{k: r[k] for k in ("run_name", "status", "seconds", "resumed")} for r in runs], indent=2))
     print(f"session zip: {archive} ({archive.stat().st_size / 1e6:.1f} MB)")
     if problems:
         print(json.dumps(problems, indent=2, ensure_ascii=False))

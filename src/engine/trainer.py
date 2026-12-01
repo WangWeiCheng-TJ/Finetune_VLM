@@ -16,8 +16,11 @@ Guards (all raise, none are logged-and-continued):
 from __future__ import annotations
 
 import copy
+import json
 import math
+import os
 from functools import partial
+from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
@@ -50,12 +53,15 @@ def mean_answer_nll(model, loader: DataLoader) -> tuple[float, int]:
     return total / tokens, n
 
 
-def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed: int, log=print) -> dict:
+def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed: int, log=print,
+                    step_log_path: str | Path | None = None, on_epoch_best=None) -> dict:
     """Train ``model.projector`` in place. Returns history, per-step log, sample counts and the freeze audit.
 
     One optimizer step = ``train.grad_accum`` micro-batches (the last step of an epoch may use fewer).
     Model selection: ``select_by=val_loss`` restores the projector state of the epoch with the lowest
     validation answer NLL; ``last`` keeps the final state. Test data never enters this function.
+    When ``step_log_path`` is set, each optimizer step is streamed and flushed to disk; ``on_epoch_best``
+    (if provided) is called with ``(epoch, val_nll, model.projector)`` whenever the tracked checkpoint updates.
     """
     precision = train_cfg.precision
     # including_emulation=False: a T4 "supports" bf16 only through slow emulation, which must not pass
@@ -118,9 +124,14 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
                 if bad:
                     raise FloatingPointError(f"non-finite projector weights {bad} after step {step}")
                 step += 1
-                step_log.append({"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
-                                 "grad_norm": grad_norm if math.isfinite(grad_norm) else None,  # inf on fp16 overflow
-                                 "skipped": bool(skipped)})
+                step_rec = {"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
+                            "grad_norm": grad_norm if math.isfinite(grad_norm) else None,  # inf on fp16 overflow
+                            "skipped": bool(skipped)}
+                step_log.append(step_rec)
+                if step_log_path is not None:
+                    with open(step_log_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(step_rec, ensure_ascii=False) + "\n")
+                        fh.flush()
                 window = []
                 if step % train_cfg.log_every == 0:
                     log(f"epoch {epoch} step {step}/{total_steps} loss {running / micro:.4f} lr {lr_used:.2e}")
@@ -139,6 +150,10 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
         log(f"epoch {epoch} done: train {running / max(1, micro):.4f} val {val_nll:.4f}")
         if train_cfg.select_by == "val_loss" and val_nll < best_val:
             best_val, best_state = val_nll, copy.deepcopy(model.projector.state_dict())
+            if on_epoch_best is not None:
+                on_epoch_best(epoch, val_nll, model.projector)
+        elif train_cfg.select_by == "last" and on_epoch_best is not None:
+            on_epoch_best(epoch, val_nll, model.projector)
     if train_cfg.select_by == "val_loss":
         model.projector.load_state_dict(best_state)
     audit = freeze_audit(digests_before, frozen_digests(model.frozen_parts()))  # raises on any changed tensor
@@ -148,9 +163,12 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
 
 
 def save_projector(projector, path, meta: dict) -> str:
-    """Save only the projector (a few MB) with its construction metadata; returns the file SHA256."""
+    """Save only the projector (a few MB) atomically with its construction metadata; returns the file SHA256."""
+    path = Path(path)
     state = {k: v.detach().cpu() for k, v in projector.state_dict().items()}
-    torch.save({"state_dict": state, "meta": meta}, path)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save({"state_dict": state, "meta": meta}, tmp)
+    os.replace(tmp, path)
     return sha256_file(path)
 
 

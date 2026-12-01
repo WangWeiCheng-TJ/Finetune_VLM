@@ -25,7 +25,9 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import random
+import shutil
 import warnings
 import zipfile
 from pathlib import Path
@@ -230,17 +232,82 @@ def dataset_dir(cfg: Cfg, cache_root: str | Path) -> Path:
     return Path(cache_root) / f"{cfg.data.subset}_{data_signature(cfg)}"
 
 
+def _copy_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _ensure_file(dst: Path, expected_sha: str | None, source_fn: Callable[[], Path], label: str) -> Path:
+    """Return ``dst`` if present with matching SHA256; otherwise fetch via ``source_fn`` and copy atomically."""
+    if dst.exists() and (expected_sha is None or sha256_file(dst) == expected_sha):
+        return dst
+    src = source_fn()
+    actual = sha256_file(src)
+    if expected_sha is not None and actual != expected_sha:
+        raise ValueError(f"{label} SHA256 {actual} != config {expected_sha}")
+    if src.resolve() != dst.resolve():
+        _copy_atomic(src, dst)
+    return dst
+
+
+def sync_mirror(cfg: Cfg, mirror_dir: str | Path, fetch: Fetch) -> Path:
+    """Keep a 2-file mirror (annotation json + subset zip) on persistent storage (e.g. Google Drive).
+
+    Each file is verified against the config SHA256 and written atomically, avoiding thousands of small
+    extracted PNGs on Drive FUSE.
+    """
+    d = cfg.data
+    root = Path(mirror_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    _ensure_file(root / d.annotation_file, d.annotation_sha256, lambda: fetch(d.annotation_file), d.annotation_file)
+    _ensure_file(root / d.archive_file, d.archive_sha256, lambda: fetch(d.archive_file), d.archive_file)
+    return root
+
+
+def mirror_fetcher(mirror_dir: str | Path, stage_dir: str | Path | None = None,
+                   expected_hashes: dict[str, str | None] | None = None) -> Fetch:
+    """Serve files from ``mirror_dir``, optionally staging each file sequentially to local ``stage_dir`` first."""
+    src_root = Path(mirror_dir)
+    stage_root = Path(stage_dir) if stage_dir is not None else None
+    hashes = expected_hashes or {}
+
+    def fetch(filename: str) -> Path:
+        src = src_root / filename
+        if not src.exists():
+            raise FileNotFoundError(f"{filename} not found in mirror {src_root}")
+        if stage_root is None:
+            return src
+        return _ensure_file(stage_root / filename, hashes.get(filename), lambda: src, filename)
+
+    return fetch
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)
     ap.add_argument("--overlay", action="append", default=[], help="same overlays as the runs (e.g. quick_subset)")
-    ap.add_argument("--cache-dir", required=True, help="dataset cache root, e.g. a Google Drive folder")
+    ap.add_argument("--cache-dir", required=True, help="extracted dataset cache root (local SSD recommended)")
+    ap.add_argument("--mirror-dir", default=None,
+                    help="persistent 2-file mirror folder (e.g. Google Drive); avoids storing extracted PNGs on Drive")
     ap.add_argument("--hf-cache-dir", default=None, help="huggingface_hub download cache (local disk)")
     args = ap.parse_args(argv)
     cfg, _ = load_config_with_overlays(args.config, args.overlay)
-    fetch = hf_fetcher(cfg.data.hf_repo_id, cfg.data.hf_revision, args.hf_cache_dir)
+    out = dataset_dir(cfg, args.cache_dir)
+    local_hit = (out / "records.jsonl").exists() and (out / "data_manifest.json").exists()
+    hf = hf_fetcher(cfg.data.hf_repo_id, cfg.data.hf_revision, args.hf_cache_dir)
+    if args.mirror_dir and not local_hit:
+        sync_mirror(cfg, args.mirror_dir, hf)
+        stage_dir = Path(args.hf_cache_dir) / "mirror" if args.hf_cache_dir else None
+        hashes = {cfg.data.annotation_file: cfg.data.annotation_sha256,
+                  cfg.data.archive_file: cfg.data.archive_sha256}
+        fetch = mirror_fetcher(args.mirror_dir, stage_dir=stage_dir, expected_hashes=hashes)
+    else:
+        fetch = hf
     records, manifest = prepare_dataset(cfg, args.cache_dir, fetch)
-    print(json.dumps({"dataset_dir": str(dataset_dir(cfg, args.cache_dir)), "n_records": len(records),
+    print(json.dumps({"dataset_dir": str(out), "local_cache_hit": local_hit,
+                      "mirror_dir": args.mirror_dir, "n_records": len(records),
                       "per_category": manifest["per_category"]}, indent=2))
 
 

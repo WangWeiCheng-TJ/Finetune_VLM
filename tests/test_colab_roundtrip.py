@@ -132,3 +132,64 @@ def test_unsafe_zip_paths_are_refused(tmp_path):
         zf.writestr("toy-session/../../escape.txt", "x")
     with pytest.raises(ValueError, match="unsafe path"):
         pull_from_colab.pull(bad, tmp_path / "dest")
+
+
+def test_resume_skips_completed_runs_archives_incomplete_and_logs_events(session, tmp_path):
+    # Copy the completed session into a fresh drive tree, break one run to simulate mid-run disconnect,
+    # and resume with --resume: verified completed runs are skipped, broken run is archived and re-run.
+    drive = tmp_path / "drive_resume" / "finetune_vlm"
+    session_dir = drive / "runs" / "resume-session"
+    shutil.copytree(session["session_dir"], session_dir)
+    broken = session_dir / "stitch_dinov2_linear_ablation__toy_tiny"
+    (broken / "run_manifest.json").unlink()  # simulate Colab disconnect before manifest was written
+
+    rc = colab_runner.main([
+        "--code-dir", str(session["code_dir"]), "--drive-root", str(drive), "--device", "cpu", "--toy",
+        "--session", "resume-session", "--resume", "--configs",
+        "configs/stitch_dinov2_mlp_qwen.yaml", "configs/stitch_dinov2_linear_ablation.yaml",
+    ])
+    assert rc == 0
+    s = json.loads((session_dir / "colab_session.json").read_text(encoding="utf-8"))
+    assert s["resumed"] is True and s["in_progress"] is False
+    by_cfg = {r["config"]: r for r in s["runs"]}
+    assert by_cfg["configs/stitch_dinov2_mlp_qwen.yaml"]["resumed"] is True
+    assert by_cfg["configs/stitch_dinov2_mlp_qwen.yaml"]["seconds"] == 0.0
+    assert by_cfg["configs/stitch_dinov2_linear_ablation.yaml"]["resumed"] is False
+    assert by_cfg["configs/stitch_dinov2_linear_ablation.yaml"]["status"] == "completed"
+    archived = list((session_dir / "aborted").glob("stitch_dinov2_linear_ablation__toy_tiny_*"))
+    assert len(archived) == 1
+    events = [json.loads(line)["event"]
+              for line in (session_dir / "session_events.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert {"run_resumed", "run_archived_incomplete", "run_completed", "session_finished"} <= set(events)
+
+
+def test_sync_mirror_keeps_two_files_and_reuses_without_refetching(tmp_path):
+    from src.config import load_config_with_overlays
+    from src.data.download_mmad import mirror_fetcher, prepare_dataset, sync_mirror
+    from src.data.toy_mmad import make_toy_mmad
+
+    toy_src = make_toy_mmad(tmp_path / "hf_remote")["annotation"].parent
+    cfg, _ = load_config_with_overlays(REPO / "configs/stitch_dinov2_mlp_qwen.yaml",
+                                       [REPO / "configs/overlays/toy_tiny.yaml"])
+    calls = []
+
+    def counting_fetch(filename: str) -> Path:
+        calls.append(filename)
+        return toy_src / filename
+
+    mirror_dir = tmp_path / "drive_mirror"
+    sync_mirror(cfg, mirror_dir, counting_fetch)
+    assert sorted(p.name for p in mirror_dir.iterdir()) == sorted([cfg.data.annotation_file, cfg.data.archive_file])
+    assert len(calls) == 2
+
+    # Second sync hits verified Drive mirror with zero remote fetches
+    sync_mirror(cfg, mirror_dir, counting_fetch)
+    assert len(calls) == 2
+
+    # Stage from mirror to local SSD and extract into local cache
+    stage_dir = tmp_path / "local_stage"
+    hashes = {cfg.data.annotation_file: cfg.data.annotation_sha256, cfg.data.archive_file: cfg.data.archive_sha256}
+    records, manifest = prepare_dataset(cfg, tmp_path / "local_data",
+                                        mirror_fetcher(mirror_dir, stage_dir=stage_dir, expected_hashes=hashes))
+    assert len(records) == manifest["n_records"] and len(records) > 0
+    assert sorted(p.name for p in stage_dir.iterdir()) == sorted([cfg.data.annotation_file, cfg.data.archive_file])

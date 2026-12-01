@@ -142,16 +142,24 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
         for s in ds.samples:
             ds.encode_sample(s)
     train_ds, val_ds = make_dataset(samples["train"], True), make_dataset(samples["val"], True)
-    result = train_projector(model, train_ds, val_ds, cfg.train, tokenizer.pad_token_id, cfg.run.seed, log)
+    meta = {"kind": cfg.projector.kind, "fusion": cfg.fusion.kind if "fusion" in cfg else None,
+            "n_visual_tokens": model.n_visual, "config_sha256": config_sha256(cfg)}
+    steps_path = out_dir / "train_steps.jsonl"
+
+    def save_best(epoch: int, val_nll: float, projector) -> None:
+        save_projector(projector, out_dir / "projector.pt", {**meta, "epoch": epoch, "val_nll": val_nll})
+        log(f"saved projector checkpoint (epoch {epoch}, val_nll {val_nll:.4f})")
+
+    result = train_projector(model, train_ds, val_ds, cfg.train, tokenizer.pad_token_id, cfg.run.seed, log,
+                             step_log_path=steps_path, on_epoch_best=save_best)
     for epoch, seen in enumerate(result["samples_per_epoch"]):
         manifest.record_count(f"train_epoch{epoch}_samples", len(train_ds), seen)
     for epoch, seen in enumerate(result["val_samples_per_epoch"]):
         manifest.record_count(f"val_epoch{epoch}_samples", len(val_ds), seen)
     manifest.set("freeze_audit", result["freeze_audit"])
-    _write_jsonl(out_dir / "train_steps.jsonl", result["step_log"])
-    manifest.add_artifact("train_steps", out_dir / "train_steps.jsonl", out_dir)
-    meta = {"kind": cfg.projector.kind, "fusion": cfg.fusion.kind if "fusion" in cfg else None,
-            "n_visual_tokens": model.n_visual, "config_sha256": config_sha256(cfg)}
+    if not steps_path.exists():
+        _write_jsonl(steps_path, result["step_log"])
+    manifest.add_artifact("train_steps", steps_path, out_dir)
     save_projector(model.projector, out_dir / "projector.pt", meta)
     manifest.add_artifact("projector", out_dir / "projector.pt", out_dir)
 
