@@ -235,7 +235,7 @@ def dataset_dir(cfg: Cfg, cache_root: str | Path) -> Path:
 def _copy_atomic(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".tmp")
-    shutil.copy2(src, tmp)
+    shutil.copyfile(src, tmp)  # copyfile avoids Drive FUSE copystat/utime errors
     os.replace(tmp, dst)
 
 
@@ -292,23 +292,45 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--mirror-dir", default=None,
                     help="persistent 2-file mirror folder (e.g. Google Drive); avoids storing extracted PNGs on Drive")
     ap.add_argument("--hf-cache-dir", default=None, help="huggingface_hub download cache (local disk)")
+    ap.add_argument("--log-file", default=None, help="optional path (e.g. on Drive) to record progress and errors")
     args = ap.parse_args(argv)
-    cfg, _ = load_config_with_overlays(args.config, args.overlay)
-    out = dataset_dir(cfg, args.cache_dir)
-    local_hit = (out / "records.jsonl").exists() and (out / "data_manifest.json").exists()
-    hf = hf_fetcher(cfg.data.hf_repo_id, cfg.data.hf_revision, args.hf_cache_dir)
-    if args.mirror_dir and not local_hit:
-        sync_mirror(cfg, args.mirror_dir, hf)
-        stage_dir = Path(args.hf_cache_dir) / "mirror" if args.hf_cache_dir else None
-        hashes = {cfg.data.annotation_file: cfg.data.annotation_sha256,
-                  cfg.data.archive_file: cfg.data.archive_sha256}
-        fetch = mirror_fetcher(args.mirror_dir, stage_dir=stage_dir, expected_hashes=hashes)
-    else:
-        fetch = hf
-    records, manifest = prepare_dataset(cfg, args.cache_dir, fetch)
-    print(json.dumps({"dataset_dir": str(out), "local_cache_hit": local_hit,
-                      "mirror_dir": args.mirror_dir, "n_records": len(records),
-                      "per_category": manifest["per_category"]}, indent=2))
+
+    log_file = args.log_file or (str(Path(args.mirror_dir).parent / "logs" / "download_mmad.log")
+                                 if args.mirror_dir else None)
+
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
+        if log_file:
+            p = Path(log_file)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with open(p, "a", encoding="utf-8") as fh:
+                fh.write(msg + "\n")
+                fh.flush()
+
+    try:
+        cfg, _ = load_config_with_overlays(args.config, args.overlay)
+        out = dataset_dir(cfg, args.cache_dir)
+        local_hit = (out / "records.jsonl").exists() and (out / "data_manifest.json").exists()
+        hf = hf_fetcher(cfg.data.hf_repo_id, cfg.data.hf_revision, args.hf_cache_dir)
+        if args.mirror_dir and not local_hit:
+            _log(f"[download_mmad] syncing 2-file mirror {args.mirror_dir} ...")
+            sync_mirror(cfg, args.mirror_dir, hf)
+            stage_dir = Path(args.hf_cache_dir) / "mirror" if args.hf_cache_dir else None
+            hashes = {cfg.data.annotation_file: cfg.data.annotation_sha256,
+                      cfg.data.archive_file: cfg.data.archive_sha256}
+            _log(f"[download_mmad] staging from mirror to {stage_dir or args.mirror_dir} and extracting to {out} ...")
+            fetch = mirror_fetcher(args.mirror_dir, stage_dir=stage_dir, expected_hashes=hashes)
+        else:
+            fetch = hf
+        records, manifest = prepare_dataset(cfg, args.cache_dir, fetch)
+        _log(json.dumps({"dataset_dir": str(out), "local_cache_hit": local_hit,
+                         "mirror_dir": args.mirror_dir, "n_records": len(records),
+                         "per_category": manifest["per_category"]}, indent=2))
+    except BaseException:
+        import traceback
+
+        _log(traceback.format_exc())
+        raise
 
 
 if __name__ == "__main__":
