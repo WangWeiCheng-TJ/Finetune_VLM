@@ -69,7 +69,7 @@ def test_real_overlays_apply_to_every_config(overlay, name):
 def test_bf16_overlay_skips_sections_the_base_lacks():
     _, (rec,) = load_config_with_overlays(CONFIGS / "baseline_dinov2_linear_probe.yaml",
                                           [CONFIGS / "overlays" / "bf16.yaml"])
-    assert sorted(rec["skipped_sections"]) == ["llm", "native_vlm", "train"]
+    assert sorted(rec["skipped_sections"]) == ["llm", "native_vlm", "train", "vision_semantic"]
     assert rec["applied"] == {"vision": {"dtype": "bfloat16"}}
 
 

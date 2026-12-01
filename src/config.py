@@ -8,12 +8,16 @@ Overlays (``configs/overlays/*.yaml``) are partial configs merged onto a full on
 variants (quick subset, bf16 on Ampere GPUs, the offline toy backend). An overlay may only change
 fields that already exist; the merged config is validated like any other, the run name gets the
 overlay name as suffix, and ``apply_overlay`` returns a record of what changed for the manifest.
+
+A stitch config may add the pair ``vision_semantic`` (a second frozen tower, SigLIP or CLIP) and
+``fusion`` (how its tokens are combined with the DINOv2 tokens of ``vision``); both or neither.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,12 +95,35 @@ VISION = {
     "dtype": F("str", choices=DTYPES),
 }
 PROJECTOR = {
-    "kind": F("str", choices=("mlp2", "linear", "pixel_shuffle_mlp")),
-    "hidden_dim": F("int", nullable=True),
+    "kind": F("str", choices=("mlp2", "linear", "pixel_shuffle_mlp", "cross_attn_resampler")),
+    "hidden_dim": F("int", nullable=True),  # MLP hidden width; FFN width for cross_attn_resampler
     "activation": F("str", nullable=True, choices=("gelu",)),
     "merge_factor": F("int", nullable=True),
     "pre_norm": F("bool"),
     "output_norm": F("str", choices=("none", "match_text_rms", "rmsnorm_gate", "layernorm_gate")),
+    "resampler": F("section", nullable=True, schema={  # null unless kind=cross_attn_resampler
+        "num_queries": F("int"),
+        "num_layers": F("int"),
+        "num_heads": F("int"),
+        "width": F("int"),
+        "pos_embed": F("str", choices=("sincos_2d", "none")),
+    }),
+}
+VISION_SEMANTIC = {  # Branch A of a dual-encoder config; ``vision`` (DINOv2) is Branch B
+    "family": F("str", choices=("siglip", "clip")),
+    "model_id": F("str"),
+    "revision": F("str"),
+    "image_size": F("int"),
+    "image_mean": F("list", item="float", min_len=3, unique=False),
+    "image_std": F("list", item="float", min_len=3, unique=False),
+    "resample": F("str", choices=("bicubic", "bilinear")),
+    "feature_layer": F("int"),  # index into hidden_states, counted from the end (-1 = last block, -2 = penultimate)
+    "dtype": F("str", choices=DTYPES),
+}
+FUSION = {
+    "kind": F("str", choices=("channel_concat_mlp", "sequence_concat_mlp")),
+    "align_grid_to": F("str", nullable=True, choices=("vision", "vision_semantic")),  # channel concat only
+    "interpolation": F("str", nullable=True, choices=("bilinear",)),                  # channel concat only
 }
 LLM = {
     "model_id": F("str"),
@@ -187,12 +214,16 @@ TINY = {
     "llm_heads": F("int"),
     "llm_kv_heads": F("int"),
     "llm_intermediate": F("int"),
+    "semantic_hidden": F("int"),  # tiny SigLIP / CLIP stub for vision_semantic
+    "semantic_layers": F("int"),
+    "semantic_heads": F("int"),
+    "semantic_patch_size": F("int"),
 }
 
 SECTIONS = {
     "run": RUN, "data": DATA, "split": SPLIT, "vision": VISION, "projector": PROJECTOR, "llm": LLM,
     "prompt": PROMPT, "chat": CHAT, "train": TRAIN, "eval": EVAL, "diagnostics": DIAGNOSTICS,
-    "probe": PROBE, "native_vlm": NATIVE_VLM, "tiny": TINY,
+    "probe": PROBE, "native_vlm": NATIVE_VLM, "tiny": TINY, "vision_semantic": VISION_SEMANTIC, "fusion": FUSION,
 }
 REQUIRED_BY_KIND = {
     "stitch": ("run", "data", "split", "vision", "projector", "llm", "prompt", "chat", "train", "eval",
@@ -200,6 +231,7 @@ REQUIRED_BY_KIND = {
     "linear_probe": ("run", "data", "split", "vision", "probe"),
     "native_vlm": ("run", "data", "split", "native_vlm", "prompt", "eval"),
 }
+OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion")}  # the dual-encoder pair (validated together)
 
 
 class Cfg:
@@ -320,7 +352,7 @@ def _cross_checks(c: dict) -> None:
 
     if "projector" in c:
         p = c["projector"]
-        if p["kind"] in ("mlp2", "pixel_shuffle_mlp") and (p["hidden_dim"] is None or p["activation"] is None):
+        if p["kind"] != "linear" and (p["hidden_dim"] is None or p["activation"] is None):
             raise ConfigError(f"projector.kind={p['kind']} needs hidden_dim and activation")
         if p["kind"] == "linear" and (p["hidden_dim"] is not None or p["activation"] is not None):
             raise ConfigError("projector.kind=linear needs hidden_dim=null and activation=null")
@@ -333,6 +365,44 @@ def _cross_checks(c: dict) -> None:
                                   "keep_registers=false and patch_pool=1")
         elif p["merge_factor"] is not None:
             raise ConfigError("projector.merge_factor must be null unless kind=pixel_shuffle_mlp")
+        if (p["kind"] == "cross_attn_resampler") != (p["resampler"] is not None):
+            raise ConfigError("projector.resampler must be set exactly when projector.kind=cross_attn_resampler")
+        if p["resampler"] is not None:
+            r = p["resampler"]
+            for key in ("num_queries", "num_layers", "num_heads", "width"):
+                if r[key] < 1:
+                    raise ConfigError(f"projector.resampler.{key} must be >= 1")
+            if r["width"] % r["num_heads"]:
+                raise ConfigError("projector.resampler.width must be divisible by num_heads")
+            if r["pos_embed"] == "sincos_2d":
+                side = math.isqrt(r["num_queries"])
+                if side * side != r["num_queries"]:
+                    raise ConfigError("projector.resampler.num_queries must be a perfect square (an s x s grid of "
+                                      "query anchors) for pos_embed=sincos_2d")
+                if r["width"] % 4:
+                    raise ConfigError("projector.resampler.width must be divisible by 4 for pos_embed=sincos_2d")
+                if c["vision"]["keep_cls"] or c["vision"]["keep_registers"]:
+                    raise ConfigError("cross_attn_resampler with pos_embed=sincos_2d reads a pure patch grid: needs "
+                                      "vision.keep_cls=false and keep_registers=false")
+
+    if ("vision_semantic" in c) != ("fusion" in c):
+        raise ConfigError("sections vision_semantic and fusion must appear together (dual-encoder stitch)")
+    if "fusion" in c:
+        fu, vs = c["fusion"], c["vision_semantic"]
+        if fu["kind"] == "channel_concat_mlp" and (fu["align_grid_to"] is None or fu["interpolation"] is None):
+            raise ConfigError("fusion.kind=channel_concat_mlp needs align_grid_to and interpolation")
+        if fu["kind"] == "sequence_concat_mlp" and (fu["align_grid_to"] is not None or fu["interpolation"] is not None):
+            raise ConfigError("fusion.kind=sequence_concat_mlp appends both grids unchanged: align_grid_to and "
+                              "interpolation must be null")
+        if c["projector"]["kind"] not in ("mlp2", "linear"):
+            raise ConfigError("dual-encoder fusion heads take projector.kind mlp2 or linear")
+        if c["vision"]["keep_cls"] or c["vision"]["keep_registers"]:
+            raise ConfigError("dual vision encoders need a pure patch grid: vision.keep_cls=false and "
+                              "keep_registers=false")
+        if vs["feature_layer"] >= 0:
+            raise ConfigError("vision_semantic.feature_layer counts blocks from the end and must be negative")
+        if len(vs["image_mean"]) != 3 or len(vs["image_std"]) != 3:
+            raise ConfigError("vision_semantic.image_mean/image_std need exactly 3 values")
 
     if "llm" in c:
         llm = c["llm"]
@@ -380,7 +450,7 @@ def validate_config(raw: dict) -> Cfg:
         raise ConfigError(f"run.kind must be one of {list(REQUIRED_BY_KIND)}, got {kind!r}")
     required = set(REQUIRED_BY_KIND[kind])
     is_tiny = isinstance(raw["run"], dict) and raw["run"].get("backend") == "tiny_random"
-    allowed = required | ({"tiny"} if is_tiny else set())
+    allowed = required | set(OPTIONAL_BY_KIND.get(kind, ())) | ({"tiny"} if is_tiny else set())
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ConfigError(f"sections {unknown} are not allowed for run.kind={kind}")

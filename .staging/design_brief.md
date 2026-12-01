@@ -113,3 +113,77 @@ Stage E 報帳與搬運(周邊) manifest / batch_summarizer / pack_for_colab ─
 - 新增kNN caption檢索基線：用probe特徵找最像的訓練圖，直接複製它的caption，報BLEU-4/ROUGE-L/關鍵詞命中。
 
 **Non-Goals不變**；新增的pixel-shuffle與norm-gate config只在`RUN_EXTRAS=True`時跑，不改主實驗的判讀規則。
+
+## Wave 3變更：雙視覺編碼器與Cross-Attention Resampler(2026-12-01，寫在程式碼之前，與程式碼同一次commit)
+
+規格來源：`.staging/wave3_brief.md`。Wave 1把方案2(雙編碼器)與方案4(Resampler)列為Non-Goal，這一波把它們做成可由config切換的對照組；主實驗與既有判讀規則不變。
+
+### W3-1.1 目標與預先鎖定的判讀
+
+三個新config，每個只改接法，其餘欄位(資料、切分、LLM、訓練預算、評估、診斷門檻)與`stitch_dinov2_mlp_qwen.yaml`相同：
+
+| config | 接法 | 送進LLM的視覺token | 可訓練參數 |
+| :--- | :--- | ---: | ---: |
+| `stitch_dual_siglip_dinov2_concat.yaml` | SigLIP 14×14 grid雙線性插值到DINOv2的16×16，各自LayerNorm後沿channel串接成1536維，一顆2層MLP | 256 | 約4.7M |
+| `stitch_dual_eagle_style_seq.yaml` | 兩個branch各自LayerNorm + 各一顆2層MLP，沿序列串接`[SigLIP 196 ; DINOv2 256]`，不插值 | 452 | 約7.1M |
+| `stitch_dinov2_resampler.yaml` | 64個learnable query(8×8)對256個DINOv2 patch做1層cross-attention + FFN，query與key加2D sin-cos位置編碼 | 64 | 約6.0M |
+
+兩個dual config的`projector.pre_norm`是`true`(主實驗是`false`)：SigLIP取倒數第2層的residual stream，沒有經過最後的LayerNorm，尺度與DINOv2的輸出不同，不先各自正規化，串接後會由尺度大的一邊主導MLP輸入。這是dual與主實驗之間唯一的非接法差異。
+
+單一seed、test約330張圖，跨run的差距小於0.03(Macro-F1或Accuracy)一律記為打平。每個run仍各自套用上面的卡關判讀表；跨run的判讀先寫死如下：
+
+| 比較 | 預期 | 判讀 |
+| :--- | :--- | :--- |
+| dual concat vs 主實驗(2層MLP) | dual run的probe用兩顆encoder的pooled特徵串接。它若不高於主實驗的DINOv2 probe，SigLIP沒有帶來可線性分開的額外缺陷資訊，LLM分類預期打平 | dual probe高、LLM分類打平：卡在融合頭或資料量；dual probe與LLM都高：語意端有用 |
+| dual seq vs dual concat | 預期打平(Eagle的同類比較兩者相近)；seq多196個token與一顆MLP | seq要明顯較好，才值得付將近2倍的視覺序列長度 |
+| resampler vs 主實驗 | 預期Defect Localization多選題與caption位置詞recall下降(Honeybee與Cambrian-1都指出resampler缺空間歸納偏置) | 位置題若打平：2D位置編碼補回了位置，或這批位置題不需要16×16的grid |
+
+### W3-1.3 資料流
+
+```text
+pixel_values          [B,3,224,224] DINOv2 mean/std ─> DINOv2(凍結) ─> patch [B,256,768] (16x16) ──┐
+pixel_values_semantic [B,3,224,224] SigLIP mean/std ─> SigLIP(凍結) ─> hidden_states[-2] [B,196,768] (14x14) ─┤
+                                                                                                          v
+channel_concat_mlp : SigLIP 14x14 -> 16x16 bilinear -> 各自LayerNorm -> concat [B,256,1536] -> MLP -> [B,256,1536]
+sequence_concat_mlp: 各自LayerNorm -> MLP_a [B,196,1536] / MLP_b [B,256,1536] -> concat(dim=1) -> [B,452,1536]
+cross_attn_resampler(只接DINOv2): queries [64,768] x patch [B,256,768] -> 1層cross-attn + FFN -> Linear -> [B,64,1536]
+```
+
+只有dual config的batch才帶`pixel_values_semantic`：同一張圖讀一次、resize一次(cache)，兩個branch各用自己config的mean/std正規化。
+
+### W3-1.4 I/O契約
+
+| 位置 | Shape / 規則 |
+| :--- | :--- |
+| `resize_token_grid(tokens, src, dst)` | `[B, h·w, D]` → `[B, H·W, D]`；row-major grid，`F.interpolate(bilinear, align_corners=False)`，兩個grid的cell中心對齊同一張圖的範圍；`src == dst`時原樣回傳；token數與宣告的grid不符直接raise，不截斷也不補零 |
+| `SemanticTower.forward_all` | 與`VisionTower.forward_all`同介面：`(summary [B,D], registers [B,0,D], patches [B,N,D], (gh,gw))`；patches取`hidden_states[feature_layer]`(CLIP去掉CLS)；summary是模型自己的影像向量(SigLIP的MAP head、CLIP的post-LN CLS)，只給linear probe的`cls` pooling用 |
+| `DualEncoderFusion.forward((sem, geo))` | `sem [B,N_a,D_a]`、`geo [B,N_b,D_b]` → `[B, N', D_llm]`；channel：`N' = H·W`(對齊目標grid)；sequence：`N' = N_a + N_b`，順序固定為語意端在前 |
+| `CrossAttentionResampler.forward(tokens)` | `[B, g², D_vis]` → `[B, num_queries, D_llm]`，與輸入grid大小無關；`pos_embed=sincos_2d`時key位置是patch中心`(r+0.5, c+0.5)`，query的s×s anchor映射到同一座標系`((i+0.5)·g/s, (j+0.5)·g/s)` |
+| `<image>`拼接 | `n_visual`改由接法決定(256 / 452 / 64)；每列恰好`n_visual`個`-200`，labels在prompt與影像位置全為`-100`，規則與Wave 1相同 |
+
+**凍結契約**：`StitchedVLM.frozen_parts()`回傳`{"vision": DINOv2, "vision_semantic": SigLIP(只有dual), "llm": LLM}`。可訓練集合仍必須恰好是`projector.*`(dual時是`DualEncoderFusion`的全部參數)；每個optimizer step對三個凍結部分檢查`.grad`為None；訓練前後對三者逐tensor算SHA256，`freeze_audit`記`<part>_sha256_before/after`與`n_<part>_tensors`，任一位元改變就讓run失敗並列出tensor名稱。
+
+**Config**：`projector.kind`新增`cross_attn_resampler`與`projector.resampler`子區塊(`num_queries`、`num_layers`、`num_heads`、`width`、`pos_embed`；其他接法填null)；stitch run可選的成對section `vision_semantic`(Branch A：`family`為`siglip`或`clip`、`feature_layer`)與`fusion`(`kind`、`align_grid_to`、`interpolation`)，兩者必須同時出現。`tiny`新增`semantic_*`四欄，給離線的tiny SigLIP/CLIP stub用。`bf16`與`toy_tiny` overlay新增`vision_semantic`區塊，沒有這個section的config會把它列進`skipped_sections`。
+
+**Dummy Fixture**：沿用`toy_mmad`；toy SigLIP stub為48px、patch 16(3×3 grid)、hidden 24，toy DINOv2是56px、patch 14(4×4 grid)、hidden 32，channel concat因此真的走3×3→4×4插值，seq concat是9+16=25個token。
+
+### W3-2.1–2.2 拆單與派工
+
+| Task | 檔案 | 內容 | 能力級 | 實作 / 測試 |
+| :-: | :--- | :--- | :-: | :--- |
+| W3-T1 | `src/config.py`、`configs/*.yaml`、overlays | schema、跨欄位檢查、3個新config | L2 | 同一模型(見審查報告的偏離規格) |
+| W3-T2 | `src/models/projector.py` | `sincos_2d`、`CrossAttentionResampler`、`cross_attn_resampler` | L4 | 同上 |
+| W3-T3 | `src/models/dual_vision.py` | `resize_token_grid`、`SemanticTower`、`DualEncoderFusion`、tiny stub與HF載入 | L4 | 同上 |
+| W3-T4 | `stitched_vlm.py`、`freeze_guard.py`、`trainer.py`、`manifest.py` | 三部分凍結稽核、雙輸入encode | L3 | 同上 |
+| W3-T5 | `defect_dataset.py`、`diagnostics.py`、`dinov2_probe.py`、`pipeline.py`、`report.py`、`plot_diagnostics.py` | 第二個影像view、每個凍結branch各自的cosine、dual probe特徵串接 | L2 | 同上 |
+| W3-T6 | notebook、README、docs | Colab可選跑齊4種單編碼器接法 + 2種雙視覺方案 | L1 | 同上 |
+
+**測試要求**(`tests/test_dual_vision_and_resampler.py`，先寫、實作期間不改)：(a)14×14對16×16插值與逐點naive雙線性實作完全一致，線性場在內部被精確重建，方向不翻轉，grid相同時是恆等；(b)兩種dual接法跑3步真實backward + optimizer step，DINOv2、SigLIP、LLM的逐tensor SHA256零變動、融合頭每個參數都有更新，故意解凍或就地改動SigLIP都會被抓到；(c)Resampler對16、36、256個輸入token都輸出`num_queries`個token，`<image>`位置與`-100`遮罩一對一對齊，loss等於HF內部shift後的CE；另外cross-attention與`nn.MultiheadAttention`同權重時輸出相同，無位置編碼時對patch順序不變、有位置編碼時會變。
+
+### W3 Non-Goals
+
+- 不做Cambrian-1的SVA、BLIP-2的Q-Former預訓練、MMVP的Interleaved-MoF逐位置交錯、三顆以上encoder
+- Resampler只接單一DINOv2；雙編碼器的融合頭只接`mlp2`或`linear`
+- 不解凍任何encoder，也不做Eagle的pre-alignment階段
+- 不另做dual的linear-probe-only config：dual stitch run自己報兩顆encoder特徵串接的probe
+- 不跑多seed、不做超參數搜尋

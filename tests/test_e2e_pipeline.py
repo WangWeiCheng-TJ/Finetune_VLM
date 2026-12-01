@@ -47,7 +47,8 @@ def test_manifest_records_the_overlay_as_a_deviation(stitch_run):
     _, _, m, _, _ = stitch_run
     (ov,) = m["overlays"]
     assert ov["name"] == "toy_tiny" and ov["sha256"] == sha256_file(TOY_OVERLAY)
-    assert ov["applied"]["run"] == {"backend": "tiny_random"} and ov["skipped_sections"] == []
+    # vision_semantic (the dual-encoder tower) is not in a single-encoder config: skipped and recorded
+    assert ov["applied"]["run"] == {"backend": "tiny_random"} and ov["skipped_sections"] == ["vision_semantic"]
     assert any('"overlay": "toy_tiny"' in d for d in m["deviations"])
     assert m["config"]["run"]["backend"] == "tiny_random"  # the merged config is what gets recorded
 
@@ -117,7 +118,8 @@ def test_linear_probe_and_sanity_runs(stitch_run):
     cfg, ovs = load_config_with_overlays(CONFIGS / "baseline_dinov2_linear_probe.yaml", [TOY_OVERLAY])
     probe = pipeline_mod.run(cfg, root / "data", root / "probe", "cpu", toy_fetcher(toy), GIT, overlays=ovs)
     assert probe["status"] == "completed" and probe["freeze_audit"] == {}
-    assert sorted(probe["overlays"][0]["skipped_sections"]) == ["chat", "diagnostics", "eval", "llm", "train"]
+    assert sorted(probe["overlays"][0]["skipped_sections"]) == ["chat", "diagnostics", "eval", "llm", "train",
+                                                                "vision_semantic"]
     assert probe["metrics"]["probe"]["test_macro_f1"] == main["metrics"]["probe"]["test_macro_f1"]  # same features
     cfg, ovs = load_config_with_overlays(CONFIGS / "sanity_permuted_captions.yaml", [TOY_OVERLAY])
     sanity = pipeline_mod.run(cfg, root / "data", root / "sanity", "cpu", toy_fetcher(toy), GIT, overlays=ovs)

@@ -6,6 +6,9 @@ resolution, pooling or domain gap of DINOv2). Features are pooled patch tokens (
 and/or the CLS token, concatenated in ``probe.pooling`` order. Standardisation statistics and the
 ridge / logistic weights use the training split only; lambda is picked on val, test is scored once.
 
+For a dual-encoder run the features of the second tower (SigLIP / CLIP; its ``cls`` is the model's own
+pooled image embedding) are appended to the DINOv2 ones, so the probe bounds what the fusion head sees.
+
 ``knn_captions`` is the cheapest caption baseline: copy the caption of the most similar training
 image (cosine on the standardised probe features). Caption scores of the stitched LLM only mean
 something if they beat this.
@@ -26,13 +29,22 @@ def pool_features(cls: torch.Tensor, patches: torch.Tensor, pooling: list[str]) 
 
 
 @torch.no_grad()
-def extract_features(tower, loader, pooling: list[str], device: str) -> tuple[np.ndarray, list[dict]]:
-    """Run the frozen tower over a loader of {pixel_values, samples}; returns float32 features + samples."""
+def extract_features(tower, loader, pooling: list[str], device: str, semantic=None) -> tuple[np.ndarray, list[dict]]:
+    """Run the frozen tower over a loader of {pixel_values, samples}; returns float32 features + samples.
+
+    ``semantic``: the second tower of a dual-encoder model; its pooled features (from
+    ``pixel_values_semantic``) are appended after the DINOv2 ones: [M, D * P] -> [M, (D + D_a) * P].
+    """
     feats, samples = [], []
     dtype = next(tower.parameters()).dtype
     for batch in loader:
         cls, _, patches, _ = tower.forward_all(batch["pixel_values"].to(device, dtype))
-        feats.append(pool_features(cls.float(), patches.float(), pooling).cpu())
+        f = pool_features(cls.float(), patches.float(), pooling)
+        if semantic is not None:
+            s_dtype = next(semantic.parameters()).dtype
+            s_cls, _, s_patches, _ = semantic.forward_all(batch["pixel_values_semantic"].to(device, s_dtype))
+            f = torch.cat([f, pool_features(s_cls.float(), s_patches.float(), pooling)], dim=-1)
+        feats.append(f.cpu())
         samples.extend(batch["samples"])
     x = torch.cat(feats).numpy().astype(np.float32)
     if not np.isfinite(x).all():

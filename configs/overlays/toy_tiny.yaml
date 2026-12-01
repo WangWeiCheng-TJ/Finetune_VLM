@@ -1,6 +1,6 @@
-# 離線toy backend：tiny random DINOv2-with-registers / Qwen2 + 字元級ToyTokenizer + src/data/toy_mmad.py合成資料。
+# 離線toy backend：tiny random DINOv2-with-registers / SigLIP(或CLIP) / Qwen2 + 字元級ToyTokenizer + src/data/toy_mmad.py合成資料。
 # 本地CPU測試與Colab開跑前的preflight用，一個run幾十秒，數字不具實驗意義。
-# 只改既有欄位；base config沒有的section(例如linear probe沒有llm)會被略過並記進run_manifest.json的overlays。
+# 只改既有欄位；base config沒有的section(例如linear probe沒有llm、單編碼器config沒有vision_semantic)會被略過並記進run_manifest.json的overlays。
 run:
   backend: tiny_random
 tiny:
@@ -14,6 +14,10 @@ tiny:
   llm_heads: 4
   llm_kv_heads: 2
   llm_intermediate: 64
+  semantic_hidden: 24           # 與DINOv2的32不同，channel concat真的是24+32
+  semantic_layers: 2            # feature_layer=-2要有至少2個block
+  semantic_heads: 2
+  semantic_patch_size: 16
 data:
   hf_repo_id: toy/mmad          # 只能從--local-mirror讀；誤連HF會直接失敗
   hf_revision: toy
@@ -22,6 +26,9 @@ data:
   categories: [widget, gadget]
 vision:
   image_size: 56                # 4x4 patch grid
+  dtype: float32
+vision_semantic:
+  image_size: 48                # patch 16 -> 3x3 grid：channel concat真的要插值到DINOv2的4x4
   dtype: float32
 llm:
   dtype: float32

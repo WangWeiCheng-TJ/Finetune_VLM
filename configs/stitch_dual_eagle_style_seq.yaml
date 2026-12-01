@@ -1,0 +1,147 @@
+# 方案2b：凍結SigLIP + 凍結DINOv2各自LayerNorm、各接一顆2層MLP投影到1536，沿序列串接[SigLIP 196 ; DINOv2 256] = 452個視覺token。
+# 兩個grid大小不同也不插值。這是Eagle(Shi et al., ICLR 2025)比較過的Sequence Append：效果與channel concat相近，
+# 但序列長度隨encoder數增加，Eagle最後選的是channel concat。檔名沿用wave3_brief的命名。
+# 與stitch_dual_siglip_dinov2_concat.yaml只差fusion。
+run:
+  name: stitch_dual_eagle_style_seq
+  kind: stitch
+  backend: hf
+  seed: 0
+  sanity: none
+  deviated_from: null
+
+data:
+  source: mmad
+  hf_repo_id: jiang-cc/MMAD
+  hf_revision: 13e5c0e403fb9c9a09babfab20027bc03736fb97  # MMAD main on 2026-12-01
+  annotation_file: mmad.json
+  # 與MMAD官方LEADERBOARD.md公布的修正版mmad.json相同(8366 queries / 39670 questions，2026-12-01下載實測)
+  annotation_sha256: c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143
+  subset: DS-MVTec
+  archive_file: DS-MVTec.zip
+  archive_sha256: 1b0ff7b548021e977a755b02167c069dc03e701718d4436e635071f7e1f899f3
+  categories: [bottle, cable, capsule, carpet, grid, hazelnut, leather, metal_nut, pill, screw, tile, toothbrush,
+               transistor, wood, zipper]
+  max_images_per_label: null
+  selection_seed: 0
+  caption_source: ds_captions_xlsx
+  caption_file: DS-MVTec/captions.xlsx
+  normal_caption: "No defect is visible on the object."
+  tasks: [caption, classify, mcq]
+  mcq_types: [Anomaly Detection, Defect Classification, Defect Localization, Defect Description]
+
+split:
+  group_key: source_image
+  ratios: {train: 0.6, val: 0.2, test: 0.2}
+  seed: 0
+  k_shot: null
+
+vision:
+  family: dinov2
+  model_id: facebook/dinov2-with-registers-base
+  revision: main
+  image_size: 224            # 16x16 patch grid -> 256 visual tokens
+  image_mean: [0.485, 0.456, 0.406]
+  image_std: [0.229, 0.224, 0.225]
+  resample: bicubic
+  keep_cls: false
+  keep_registers: false
+  patch_pool: 1
+  dtype: float16
+
+vision_semantic:             # Branch A(全域語意端)；上面的vision(DINOv2)是Branch B(幾何紋理端)
+  family: siglip
+  model_id: google/siglip-base-patch16-224
+  revision: 7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed  # 2026-12-01的main(最後更新2024-09-26)；只有vision tower會被載入
+  image_size: 224            # patch 16 -> 14x14 = 196個token，沒有CLS
+  image_mean: [0.5, 0.5, 0.5]  # 照preprocessor_config.json
+  image_std: [0.5, 0.5, 0.5]
+  resample: bicubic          # preprocessor_config.json的resample=3
+  feature_layer: -2          # hidden_states[-2]：倒數第2個block的輸出(LLaVA與Prismatic的慣例)
+  dtype: float16
+
+fusion:
+  kind: sequence_concat_mlp
+  align_grid_to: null        # 不對齊grid：兩組token各自投影後原樣串接，語意端在前
+  interpolation: null
+
+projector:
+  kind: mlp2                 # 每個branch一顆Linear(768,1536) -> GELU -> Linear(1536,1536)，兩顆加LayerNorm約7.1M參數(7,087,104)
+  hidden_dim: 1536
+  activation: gelu
+  merge_factor: null
+  pre_norm: true             # 兩個branch各自LayerNorm(SigLIP倒數第2層沒有經過最後的LayerNorm，尺度與DINOv2不同)
+  output_norm: none          # 不做norm對齊，讓diagnostics看到原始norm比
+  resampler: null            # 只有kind=cross_attn_resampler才填
+
+llm:
+  model_id: Qwen/Qwen2.5-1.5B-Instruct
+  revision: main
+  load_mode: causal_lm
+  submodule: null
+  trust_remote_code: false
+  dtype: float16             # Colab T4不支援bf16；L4/A100改bfloat16並把train.precision改bf16，記入deviations
+  load_in_4bit: false
+  attn_implementation: sdpa
+
+prompt:
+  system: "You are an industrial visual inspection assistant."
+  caption_question: "Describe the defect in this image. If there is no defect, say so."
+  classify_question: "Which defect type does this image show?\n{options}\nAnswer with the option letter only."
+  mcq_question: "{question}\n{options}\nAnswer with the option letter only."
+  option_format: "{letter}. {text}"
+
+chat:
+  template: "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n<image>\n{question}<|im_end|>\n<|im_start|>assistant\n"
+  image_placeholder: "<image>"
+  answer_suffix: "<|im_end|>"
+  max_length: 1024
+
+train:
+  epochs: 2
+  batch_size: 4
+  grad_accum: 4
+  lr: 5.0e-4
+  weight_decay: 0.0
+  warmup_ratio: 0.03
+  scheduler: cosine
+  grad_clip: 1.0
+  precision: fp16
+  max_overflow_skips: 50
+  select_by: val_loss
+  log_every: 20
+
+eval:
+  split: test
+  batch_size: 8
+  gen_batch_size: 8
+  caption_max_new_tokens: 96
+  keywords:
+    # 事先由MVTec缺陷資料夾名稱與通用方位詞定義，不從caption統計挑選
+    location: [top, bottom, left, right, upper, lower, center, centre, middle, edge, corner, side, inner, outer,
+               front, back, head, neck, tip, rim, border, interior, surface]
+    morphology: [broken, break, breakage, crack, scratch, hole, cut, bent, poke, squeeze, squeezed, contamination,
+                 color, glue, oil, rough, thread, misplaced, missing, flip, liquid, print, imprint, split, damaged,
+                 manipulated, stroke, frayed]
+
+diagnostics:
+  n_images: 96
+  swap_modes: [normal, different_label, random, zero]
+  swap_seed: 0
+  thresholds:
+    norm_ratio_low: 0.1
+    norm_ratio_high: 10.0
+    collapse_cosine: 0.9
+    swap_delta_nll_min: 0.05
+    flip_rate_min: 0.1
+    probe_good_macro_f1: 0.5
+    projector_gap_macro_f1: 0.15
+
+probe:
+  kind: ridge
+  pooling: [cls, mean, max]
+  lambdas: [0.1, 1.0, 10.0, 100.0, 1000.0]
+  standardize: true
+  std_eps: 1.0e-6
+  logistic_max_iter: 1000
+  feature_batch_size: 32

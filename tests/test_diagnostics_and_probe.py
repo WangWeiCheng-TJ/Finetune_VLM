@@ -42,7 +42,8 @@ def test_collect_tokens_text_norm_matches_manual_embedding_norms(toy_records):
     ds = DefectDataset(samples, root, tok, CFG.prompt.system, CFG.chat, CFG.vision, model.n_visual, False)
     loader = torch.utils.data.DataLoader(ds, batch_size=2, collate_fn=lambda b: collate(b, tok.pad_token_id, "right"))
     raw, proj, got, norms = collect_tokens(model, loader)
-    assert raw.shape == (3, model.n_visual, 32) and proj.shape == (3, model.n_visual, model.llm_hidden)
+    assert set(raw) == {"vision"}  # one entry per frozen vision tower; dual-encoder models add vision_semantic
+    assert raw["vision"].shape == (3, model.n_visual, 32) and proj.shape == (3, model.n_visual, model.llm_hidden)
     emb = model.llm.get_input_embeddings().weight
     manual = []
     for i in range(3):

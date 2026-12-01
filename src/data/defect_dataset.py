@@ -136,13 +136,17 @@ def load_image(path: str | Path, vision: Cfg) -> torch.Tensor:
 
 
 class DefectDataset(Dataset):
-    """Items: pixel_values [3,H,W], input_ids/labels/attention_mask lists, and the sample dict."""
+    """Items: pixel_values [3,H,W], input_ids/labels/attention_mask lists, and the sample dict.
+
+    With ``vision_semantic`` (dual-encoder configs) every item also holds ``pixel_values_semantic``: the
+    same image resized and normalised with the second tower's own size and mean/std.
+    """
 
     def __init__(self, samples: list[dict], image_root: str | Path, tokenizer, system: str, chat: Cfg,
-                 vision: Cfg, n_visual: int, with_answer: bool):
+                 vision: Cfg, n_visual: int, with_answer: bool, vision_semantic: Cfg | None = None):
         self.samples, self.image_root = samples, Path(image_root)
         self.tokenizer, self.system, self.chat, self.vision = tokenizer, system, chat, vision
-        self.n_visual, self.with_answer = n_visual, with_answer
+        self.n_visual, self.with_answer, self.vision_semantic = n_visual, with_answer, vision_semantic
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -155,7 +159,10 @@ class DefectDataset(Dataset):
     def __getitem__(self, i: int) -> dict:
         s = self.samples[i]
         item = self.encode_sample(s)
-        item["pixel_values"] = load_image(self.image_root / s["image_relpath"], self.vision)
+        path = self.image_root / s["image_relpath"]
+        item["pixel_values"] = load_image(path, self.vision)
+        if self.vision_semantic is not None:
+            item["pixel_values_semantic"] = load_image(path, self.vision_semantic)
         item["sample"] = s
         return item
 
@@ -163,20 +170,36 @@ class DefectDataset(Dataset):
 class ImageRecordDataset(Dataset):
     """One item per image record (no text); used for linear-probe feature extraction."""
 
-    def __init__(self, records: list[dict], image_root: str | Path, vision: Cfg):
+    def __init__(self, records: list[dict], image_root: str | Path, vision: Cfg, vision_semantic: Cfg | None = None):
         self.records, self.image_root, self.vision = records, Path(image_root), vision
+        self.vision_semantic = vision_semantic
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, i: int) -> dict:
         r = self.records[i]
-        return {"pixel_values": load_image(self.image_root / r["image_relpath"], self.vision), "sample": r}
+        path = self.image_root / r["image_relpath"]
+        item = {"pixel_values": load_image(path, self.vision), "sample": r}
+        if self.vision_semantic is not None:
+            item["pixel_values_semantic"] = load_image(path, self.vision_semantic)
+        return item
+
+
+def _stack_semantic(items: list[dict], batch: dict) -> dict:
+    """Add ``pixel_values_semantic`` [B, 3, H', W'] when the items carry the second view (all or none)."""
+    has = ["pixel_values_semantic" in it for it in items]
+    if any(has):
+        if not all(has):
+            raise ValueError("batch mixes items with and without pixel_values_semantic")
+        batch["pixel_values_semantic"] = torch.stack([it["pixel_values_semantic"] for it in items])
+    return batch
 
 
 def collate_images(items: list[dict]) -> dict:
-    """Image-only batch for feature extraction: pixel_values [B, 3, H, W] and the records."""
-    return {"pixel_values": torch.stack([it["pixel_values"] for it in items]), "samples": [it["sample"] for it in items]}
+    """Image-only batch for feature extraction: pixel_values [B, 3, H, W] (+ the second view) and the records."""
+    return _stack_semantic(items, {"pixel_values": torch.stack([it["pixel_values"] for it in items]),
+                                   "samples": [it["sample"] for it in items]})
 
 
 def collate(items: list[dict], pad_token_id: int, padding_side: str) -> dict:
@@ -197,11 +220,11 @@ def collate(items: list[dict], pad_token_id: int, padding_side: str) -> dict:
             labels.append([IGNORE_INDEX] * pad + it["labels"])
             mask.append([0] * pad + it["attention_mask"])
             prompt_len.append(it["prompt_len"] + pad)
-    return {
+    return _stack_semantic(items, {
         "input_ids": torch.tensor(ids, dtype=torch.long),
         "labels": torch.tensor(labels, dtype=torch.long),
         "attention_mask": torch.tensor(mask, dtype=torch.long),
         "prompt_len": torch.tensor(prompt_len, dtype=torch.long),
         "pixel_values": torch.stack([it["pixel_values"] for it in items]),
         "samples": [it["sample"] for it in items],
-    }
+    })

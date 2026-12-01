@@ -179,8 +179,12 @@ def plot_run_diagnostics(session_dir: Path, name: str, m: dict, missing: dict[st
     ax = axes[1]
     iu = np.triu_indices(arr["cosine_vision"].shape[0], k=1)
     bins = np.linspace(-1, 1, 41)
-    for vals, color, label in ((arr["cosine_vision"][iu], SERIES[0], "DINOv2 tokens"),
-                               (arr["cosine_projected"][iu], SERIES[1], "after projector")):
+    series = [(arr["cosine_vision"][iu], SERIES[0], "DINOv2 tokens"),
+              (arr["cosine_projected"][iu], SERIES[1], "after projector")]
+    if "cosine_vision_semantic" in arr.files:  # dual-encoder run: the SigLIP / CLIP tower in the third slot
+        family = m["config"]["vision_semantic"]["family"]
+        series.append((arr["cosine_vision_semantic"][iu], SERIES[2], f"{family} tokens"))
+    for vals, color, label in series:
         ax.hist(vals, bins=bins, histtype="stepfilled", color=color, alpha=0.12)
         ax.hist(vals, bins=bins, histtype="step", color=color, linewidth=2, label=label)
     ax.yaxis.set_major_locator(MaxNLocator(integer=True))

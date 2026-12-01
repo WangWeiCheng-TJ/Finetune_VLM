@@ -4,8 +4,9 @@
    in-context text positions of the probed prompts and the whole vocabulary). A ratio far from 1
    either drowns the text or makes the image invisible to attention.
 2. Cross-image cosine: pairwise cosine of mean-pooled tokens over different images (raw and
-   mean-centred) plus position-wise token cosine, before (DINOv2) and after the projector. A high
-   projected cosine on top of a lower DINOv2 cosine means the projector collapsed distinct images.
+   mean-centred) plus position-wise token cosine, before (DINOv2, and the SigLIP / CLIP tower of a
+   dual-encoder run) and after the projector. A high projected cosine on top of lower cosines in every
+   frozen tower means the projector collapsed distinct images.
 3. Image swap: teacher-forced answer NLL with the true image vs. a swapped image (another normal
    image, an image with a different label, a random image) or zeroed visual tokens, and the
    prediction flip rate on letter tasks. A near-zero delta means the LLM answers from the prompt.
@@ -67,15 +68,22 @@ def cosine_report(tokens: torch.Tensor, labels: list[str]) -> dict:
 
 
 @torch.no_grad()
-def collect_tokens(model, loader: DataLoader) -> tuple[torch.Tensor, torch.Tensor, list[dict], dict]:
-    """Raw vision tokens [M, N, D_vis] and projected tokens [M, N', D_llm] (CPU float32), the samples,
-    and text-embedding norms: in-context mean, vocabulary mean and the per-prompt means [M]."""
-    raw, proj, samples, per_prompt = [], [], [], []
+def collect_tokens(model, loader: DataLoader) -> tuple[dict[str, torch.Tensor], torch.Tensor, list[dict], dict]:
+    """Frozen tokens per vision tower and projected tokens [M, N', D_llm] (CPU float32), the samples, and
+    text-embedding norms: in-context mean, vocabulary mean and the per-prompt means [M].
+
+    The first value maps tower name -> tokens: ``{"vision": [M, N, D_vis]}``, plus
+    ``"vision_semantic": [M, N_a, D_a]`` for a dual-encoder model.
+    """
+    raw: dict[str, list] = {}
+    proj, samples, per_prompt = [], [], []
     text_norm_sum, text_count = 0.0, 0
     emb = model.llm.get_input_embeddings()
     for batch in loader:
-        vis = model.encode_images(batch["pixel_values"])
-        raw.append(vis.cpu())
+        vis = model.encode_images(batch["pixel_values"], batch.get("pixel_values_semantic"))
+        towers = {"vision_semantic": vis[0], "vision": vis[1]} if isinstance(vis, tuple) else {"vision": vis}
+        for name, tokens in towers.items():
+            raw.setdefault(name, []).append(tokens.cpu())
         proj.append(model.projector(vis).float().cpu())
         ids = batch["input_ids"].to(model.device)
         text_pos = (ids >= 0) & (batch["attention_mask"].to(model.device) == 1)  # real text, no image/pad
@@ -85,9 +93,9 @@ def collect_tokens(model, loader: DataLoader) -> tuple[torch.Tensor, torch.Tenso
         per_prompt += ((norms * text_pos).sum(dim=1) / text_pos.sum(dim=1)).cpu().tolist()
         samples.extend(batch["samples"])
     vocab_norm = float(emb.weight.float().norm(dim=-1).mean())
-    return torch.cat(raw), torch.cat(proj), samples, {"text_in_context": text_norm_sum / text_count,
-                                                       "text_vocab": vocab_norm,
-                                                       "text_per_prompt": per_prompt}
+    raw_tokens = {name: torch.cat(raw[name]) for name in sorted(raw)}  # "vision" before "vision_semantic"
+    return raw_tokens, torch.cat(proj), samples, {"text_in_context": text_norm_sum / text_count,
+                                                  "text_vocab": vocab_norm, "text_per_prompt": per_prompt}
 
 
 def norm_report(projected: torch.Tensor, text_norms: dict, thresholds) -> dict:
@@ -186,10 +194,14 @@ def verdict(report: dict, thresholds) -> list[str]:
     if norm and norm["flag_norm_mismatch"]:
         out.append(f"norm mismatch: visual/text ratio {norm['ratio_visual_to_text']:.3g}")
     cos = report.get("cosine")
-    if cos and cos["projected"]["pooled_cosine_mean"] >= thresholds.collapse_cosine \
-            and cos["projected"]["pooled_cosine_mean"] > cos["vision"]["pooled_cosine_mean"]:
-        out.append("projector collapse: projected cross-image cosine "
-                   f"{cos['projected']['pooled_cosine_mean']:.3f} > DINOv2 {cos['vision']['pooled_cosine_mean']:.3f}")
+    if cos:
+        # compare with the most collapsed frozen tower: a cosine the input already had is not the projector's
+        frozen = {name: c["pooled_cosine_mean"] for name, c in cos.items() if name != "projected"}
+        top = max(frozen, key=frozen.get)
+        projected = cos["projected"]["pooled_cosine_mean"]
+        if projected >= thresholds.collapse_cosine and projected > frozen[top]:
+            label = "DINOv2" if top == "vision" else top
+            out.append(f"projector collapse: projected cross-image cosine {projected:.3f} > {label} {frozen[top]:.3f}")
     swap = report.get("swap", {}).get("different_label")
     if swap:
         flip = swap.get("flip_rate")  # absent when the run has no letter tasks; then ΔNLL decides alone

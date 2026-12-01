@@ -9,8 +9,9 @@ Guards (all raise, none are logged-and-continued):
 - fp16 uses dynamic loss scaling (``GradScaler``): an overflowing *scaled* gradient makes the scaler
   skip that step by design; skips are counted and the run stops once ``train.max_overflow_skips``
   is exceeded;
-- per-tensor SHA256 digests of the vision encoder and the LLM are taken before and after training
-  and must be identical; a mismatch names the tensors that changed.
+- per-tensor SHA256 digests of every frozen part (``model.frozen_parts()``: the DINOv2 tower, the
+  SigLIP / CLIP tower of a dual-encoder model, the LLM) are taken before and after training and must
+  be identical; a mismatch names the part and the tensors that changed.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from torch.utils.data import DataLoader
 
 from src.data.defect_dataset import collate
 from src.models.freeze_guard import (assert_no_frozen_grads, assert_optimizer_params, assert_trainable_exact,
-                                     assert_unchanged, fingerprint, tensor_fingerprints)
+                                     freeze_audit, frozen_digests)
 from src.utils.manifest import sha256_file
 
 
@@ -62,7 +63,8 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
             including_emulation=False):
         raise RuntimeError("train.precision=bf16 but this GPU has no native bf16 (e.g. T4); use fp16")
     assert_trainable_exact(model, "projector.")
-    digests_before = {"vision": tensor_fingerprints(model.vision), "llm": tensor_fingerprints(model.llm)}
+    frozen = model.frozen_parts()  # {"vision", ["vision_semantic"], "llm"}
+    digests_before = frozen_digests(frozen)
 
     gen = torch.Generator().manual_seed(seed)
     col = partial(collate, pad_token_id=pad_token_id, padding_side="right")
@@ -96,8 +98,8 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
             last = seen == len(train_ds)
             if micro % train_cfg.grad_accum == 0 or last:
                 assert_trainable_exact(model, "projector.")
-                assert_no_frozen_grads(model.vision, "vision")
-                assert_no_frozen_grads(model.llm, "llm")
+                for part_name, part in frozen.items():
+                    assert_no_frozen_grads(part, part_name)
                 scaler.unscale_(opt)
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(model.projector.parameters(), train_cfg.grad_clip))
                 scale_before = scaler.get_scale() if scaler.is_enabled() else None
@@ -139,16 +141,10 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
             best_val, best_state = val_nll, copy.deepcopy(model.projector.state_dict())
     if train_cfg.select_by == "val_loss":
         model.projector.load_state_dict(best_state)
-    digests_after = {"vision": tensor_fingerprints(model.vision), "llm": tensor_fingerprints(model.llm)}
-    assert_unchanged(digests_before["vision"], digests_after["vision"], "vision")
-    assert_unchanged(digests_before["llm"], digests_after["llm"], "llm")
-    fp = {f"{side}_sha256_{when}": fingerprint(None, d[side])
-          for when, d in (("before", digests_before), ("after", digests_after)) for side in ("vision", "llm")}
+    audit = freeze_audit(digests_before, frozen_digests(model.frozen_parts()))  # raises on any changed tensor
     return {"history": history, "step_log": step_log, "optimizer_steps": step, "overflow_skips": overflow_skips,
             "samples_per_epoch": samples_per_epoch, "val_samples_per_epoch": val_samples_per_epoch,
-            "best_val_nll": best_val if best_state is not None else None,
-            "freeze_audit": {**fp, "n_vision_tensors": len(digests_after["vision"]),
-                             "n_llm_tensors": len(digests_after["llm"]), "passed": True}}
+            "best_val_nll": best_val if best_state is not None else None, "freeze_audit": audit}
 
 
 def save_projector(projector, path, meta: dict) -> str:

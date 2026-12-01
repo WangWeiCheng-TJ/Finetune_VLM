@@ -1,10 +1,12 @@
-"""Freeze guard for both frozen ends (vision encoder and LLM).
+"""Freeze guard for every frozen part: the vision encoder(s) and the LLM.
 
 - ``freeze`` turns off gradients and puts the module in eval mode (dropout off).
 - ``assert_trainable_exact`` checks that the parameters requiring grad are exactly the projector's.
 - ``tensor_fingerprints`` hashes every parameter and buffer (dtype, shape, bytes) with SHA256; the
   trainer compares the per-tensor digests taken before and after training and raises naming the
   tensors that changed. ``fingerprint`` folds them into one digest for ``run_manifest.json``.
+- ``frozen_digests`` / ``freeze_audit`` do this for a named set of frozen parts at once: ``vision`` and
+  ``llm`` for a single-encoder model, plus ``vision_semantic`` (the SigLIP / CLIP tower) for a dual one.
 """
 from __future__ import annotations
 
@@ -99,3 +101,28 @@ def assert_unchanged(before: dict[str, str], after: dict[str, str], name: str) -
     changed = changed_tensors(before, after)
     if changed:
         raise AssertionError(f"{name} weights changed during training in {len(changed)} tensor(s): {changed[:5]}")
+
+
+def frozen_digests(parts: dict[str, nn.Module]) -> dict[str, dict[str, str]]:
+    """Per-tensor SHA256 digests of every frozen part: part name -> ``tensor_fingerprints(part)``."""
+    return {name: tensor_fingerprints(module) for name, module in parts.items()}
+
+
+def freeze_audit(before: dict[str, dict[str, str]], after: dict[str, dict[str, str]]) -> dict:
+    """Compare two ``frozen_digests`` snapshots part by part (in order) and return the manifest record.
+
+    Raises on the first part with any changed, added or removed tensor (naming the tensors), and when the
+    two snapshots do not cover the same parts. The record holds, per part, one folded digest before and
+    after (``<part>_sha256_before`` / ``_after``) and the tensor count (``n_<part>_tensors``).
+    """
+    if list(before) != list(after):
+        raise AssertionError(f"frozen parts differ between snapshots: {list(before)} vs {list(after)}")
+    for name in before:
+        assert_unchanged(before[name], after[name], name)
+    record: dict = {"parts": list(before)}
+    for name in before:
+        record[f"{name}_sha256_before"] = fingerprint(None, before[name])
+        record[f"{name}_sha256_after"] = fingerprint(None, after[name])
+        record[f"n_{name}_tensors"] = len(after[name])
+    record["passed"] = True
+    return record

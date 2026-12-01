@@ -90,14 +90,18 @@ def make_splits(cfg: Cfg, records: list[dict]) -> dict[str, list[dict]]:
     return splits
 
 
-def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str, manifest: RunManifest) -> dict:
-    """Frozen-feature linear probe + kNN caption retrieval on train/val/eval records (counts asserted)."""
+def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str, manifest: RunManifest,
+                   semantic=None) -> dict:
+    """Frozen-feature linear probe + kNN caption retrieval on train/val/eval records (counts asserted).
+
+    ``semantic`` (dual-encoder runs): the SigLIP / CLIP tower, whose pooled features are appended."""
     eval_split = cfg.eval.split if "eval" in cfg else "test"
+    semantic_view = cfg.vision_semantic if semantic is not None else None
     feats = {}
     for split in dict.fromkeys(("train", "val", eval_split)):
-        loader = DataLoader(ImageRecordDataset(splits[split], image_root, cfg.vision),
+        loader = DataLoader(ImageRecordDataset(splits[split], image_root, cfg.vision, semantic_view),
                             batch_size=cfg.probe.feature_batch_size, shuffle=False, collate_fn=collate_images)
-        x, samples = extract_features(tower, loader, list(cfg.probe.pooling), device)
+        x, samples = extract_features(tower, loader, list(cfg.probe.pooling), device, semantic)
         manifest.record_count(f"probe_features_{split}", len(splits[split]), len(samples))
         feats[split] = (x, samples)
     labels = {s: [r["label"] for r in feats[s][1]] for s in feats}
@@ -108,6 +112,7 @@ def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str,
     refs = [r["caption"] for r in feats[eval_split][1]]
     probe["knn_caption_baseline"] = {"n_samples": len(refs), "split": eval_split,
                                      **caption_metrics(retrieved, refs, cfg.eval.keywords if "eval" in cfg else None)}
+    probe["towers"] = ["vision"] + (["vision_semantic"] if semantic is not None else [])
     return probe
 
 
@@ -126,10 +131,11 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     space = label_space(records)
     samples = {s: build_task_samples(splits[s], list(cfg.data.tasks), list(cfg.data.mcq_types), cfg.prompt, space,
                                      cfg.split.seed) for s in SPLITS}
+    semantic_view = cfg.vision_semantic if "vision_semantic" in cfg else None  # dual-encoder: second image view
 
     def make_dataset(items, with_answer):
         return DefectDataset(items, image_root, tokenizer, cfg.prompt.system, cfg.chat, cfg.vision, model.n_visual,
-                             with_answer)
+                             with_answer, semantic_view)
 
     for split in SPLITS:  # fail fast: every sequence must fit chat.max_length before any GPU time is spent
         ds = make_dataset(samples[split], True)
@@ -144,7 +150,8 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     manifest.set("freeze_audit", result["freeze_audit"])
     _write_jsonl(out_dir / "train_steps.jsonl", result["step_log"])
     manifest.add_artifact("train_steps", out_dir / "train_steps.jsonl", out_dir)
-    meta = {"kind": cfg.projector.kind, "n_visual_tokens": model.n_visual, "config_sha256": config_sha256(cfg)}
+    meta = {"kind": cfg.projector.kind, "fusion": cfg.fusion.kind if "fusion" in cfg else None,
+            "n_visual_tokens": model.n_visual, "config_sha256": config_sha256(cfg)}
     save_projector(model.projector, out_dir / "projector.pt", meta)
     manifest.add_artifact("projector", out_dir / "projector.pt", out_dir)
 
@@ -166,10 +173,11 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     manifest.record_count("diagnostics_swap_samples", len(diag), len(diag))
     labels = [s["label"] for s in tok_samples]
     swap_reports, swap_deltas = image_swap_reports(scorer, diag, list(d.swap_modes), d.swap_seed, records)
-    report = {"norm": norm_report(proj, text_norms, d.thresholds),
-              "cosine": {"vision": cosine_report(raw, labels), "projected": cosine_report(proj, labels)},
+    report = {"norm": norm_report(proj, text_norms, d.thresholds),  # raw: one entry per frozen vision tower
+              "cosine": {**{tower: cosine_report(tokens, labels) for tower, tokens in raw.items()},
+                         "projected": cosine_report(proj, labels)},
               "swap": swap_reports}
-    probe = probe_features(model.vision, cfg, splits, image_root, device, manifest)
+    probe = probe_features(model.vision, cfg, splits, image_root, device, manifest, model.vision_semantic)
     report["probe_macro_f1"] = probe["test_macro_f1"]
     report["llm_macro_f1"] = metrics.get("classify", {}).get("macro_f1")
     report["verdict"] = verdict(report, d.thresholds)
@@ -178,7 +186,8 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
              image_relpath=np.asarray([s["image_relpath"] for s in tok_samples]), label=np.asarray(labels),
              visual_norm=proj.float().norm(dim=-1).mean(dim=1).numpy(),       # [M] mean token L2 norm per image
              text_norm=np.asarray(text_norms["text_per_prompt"]),              # [M] mean text-token norm per prompt
-             cosine_vision=pooled_cosine_matrix(raw), cosine_projected=pooled_cosine_matrix(proj),  # [M, M]
+             **{f"cosine_{tower}": pooled_cosine_matrix(tokens) for tower, tokens in raw.items()},  # [M, M] each
+             cosine_projected=pooled_cosine_matrix(proj),                      # [M, M]
              swap_sample_id=np.asarray([s["sample_id"] for s in diag]),
              **{f"swap_delta_{mode}": v for mode, v in swap_deltas.items()})  # [S] per mode
     manifest.add_artifact("diagnostics_arrays", out_dir / "diagnostics_arrays.npz", out_dir)

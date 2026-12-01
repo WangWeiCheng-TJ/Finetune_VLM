@@ -129,9 +129,14 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
             problems.append(f"artifact '{name}' SHA256 mismatch")
     audit = manifest["freeze_audit"]
     if manifest["run_kind"] == "stitch":
+        parts = audit.get("parts", []) if audit else []
         if not audit or not audit.get("passed"):
             problems.append("freeze audit missing or failed")
-        elif (audit["vision_sha256_before"] != audit["vision_sha256_after"]
-              or audit["llm_sha256_before"] != audit["llm_sha256_after"]):
-            problems.append("freeze audit digests differ before/after training")
+        elif not {"vision", "llm"} <= set(parts):
+            problems.append(f"freeze audit covers {parts}, not the vision tower and the LLM")
+        else:  # every frozen part: DINOv2, the SigLIP / CLIP tower of a dual-encoder run, the LLM
+            differ = [p for p in parts if audit.get(f"{p}_sha256_before") is None
+                      or audit.get(f"{p}_sha256_before") != audit.get(f"{p}_sha256_after")]
+            if differ:
+                problems.append(f"freeze audit digests differ before/after training: {differ}")
     return problems

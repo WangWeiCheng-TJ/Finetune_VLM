@@ -9,10 +9,14 @@ Data path for one batch (main config shapes in brackets)::
       -> masked_scatter into the IMAGE_TOKEN_ID positions of the text embeddings [B, L, 1536]
       -> LLM decoder (frozen) -> hidden [B, L, 1536] -> lm_head only where labels != -100
 
+The projector may also be a ``cross_attn_resampler`` (64 tokens per image). A dual-encoder config adds a
+second frozen tower (SigLIP / CLIP, ``vision_semantic``, fed from ``pixel_values_semantic``) and the
+projector becomes a ``DualEncoderFusion`` over both token sets (``src/models/dual_vision.py``).
+
 Two backends: ``hf`` loads public checkpoints by id; ``tiny_random`` builds the same HF classes
-(``Dinov2WithRegistersModel`` / ``Dinov2Model`` and ``Qwen2ForCausalLM``) from tiny configs with a
-character-level ``ToyTokenizer`` (``build_tiny_vision`` / ``build_tiny_llm``), so the whole pipeline
-runs offline on CPU.
+(``Dinov2WithRegistersModel`` / ``Dinov2Model``, ``SiglipVisionModel`` / ``CLIPVisionModel`` and
+``Qwen2ForCausalLM``) from tiny configs with a character-level ``ToyTokenizer`` (``build_tiny_vision`` /
+``build_tiny_semantic`` / ``build_tiny_llm``), so the whole pipeline runs offline on CPU.
 """
 from __future__ import annotations
 
@@ -22,8 +26,9 @@ from torch import nn
 
 from src.config import Cfg
 from src.data.defect_dataset import IGNORE_INDEX, IMAGE_TOKEN_ID
+from src.models.dual_vision import build_fusion, build_semantic_tower
 from src.models.freeze_guard import assert_frozen, assert_trainable_exact, freeze
-from src.models.projector import Projector, build_projector, embedding_rms
+from src.models.projector import build_projector, embedding_rms
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
 
@@ -73,12 +78,18 @@ class VisionTower(nn.Module):
 
 
 class StitchedVLM(nn.Module):
-    """Frozen vision tower + trainable projector + frozen causal LM. ``n_visual`` = tokens per image after
-    the projector, i.e. the number of IMAGE_TOKEN_ID slots every input row must contain."""
+    """Frozen vision tower(s) + trainable projector + frozen causal LM. ``n_visual`` = tokens per image after
+    the projector, i.e. the number of IMAGE_TOKEN_ID slots every input row must contain.
 
-    def __init__(self, vision: VisionTower, projector: Projector, llm: nn.Module, n_visual: int):
+    ``vision_semantic`` (dual-encoder configs only) is the second frozen tower; the projector is then a
+    ``DualEncoderFusion`` taking ``(semantic tokens, DINOv2 tokens)``.
+    """
+
+    def __init__(self, vision: VisionTower, projector: nn.Module, llm: nn.Module, n_visual: int,
+                 vision_semantic: nn.Module | None = None):
         super().__init__()
         self.vision, self.projector, self.llm, self.n_visual = vision, projector, llm, n_visual
+        self.vision_semantic = vision_semantic
 
     @property
     def device(self) -> torch.device:
@@ -88,26 +99,45 @@ class StitchedVLM(nn.Module):
     def llm_hidden(self) -> int:
         return self.llm.get_input_embeddings().weight.shape[1]
 
+    def frozen_parts(self) -> dict[str, nn.Module]:
+        """Every frozen module by audit name, in a fixed order: vision, [vision_semantic], llm."""
+        parts = {"vision": self.vision}
+        if self.vision_semantic is not None:
+            parts["vision_semantic"] = self.vision_semantic
+        parts["llm"] = self.llm
+        return parts
+
     def train(self, mode: bool = True):
-        """Only the projector ever switches to train mode; both frozen ends stay in eval (no dropout)."""
+        """Only the projector ever switches to train mode; every frozen part stays in eval (no dropout)."""
         super().train(mode)
-        self.vision.eval()
-        self.llm.eval()
+        for part in self.frozen_parts().values():
+            part.eval()
         return self
 
     @torch.no_grad()
-    def encode_images(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """Frozen vision tokens [B, N_vis, D_vis] in float32."""
+    def encode_images(self, pixel_values: torch.Tensor, pixel_values_semantic: torch.Tensor | None = None):
+        """Frozen vision tokens in float32: [B, N_vis, D_vis] for one tower, or the pair
+        (semantic [B, N_a, D_a], DINOv2 [B, N_b, D_b]) for a dual-encoder model."""
         vis_dtype = next(self.vision.parameters()).dtype
-        return self.vision(pixel_values.to(self.device, vis_dtype)).float()
+        geo = self.vision(pixel_values.to(self.device, vis_dtype)).float()
+        if self.vision_semantic is None:
+            if pixel_values_semantic is not None:
+                raise ValueError("pixel_values_semantic given to a single-encoder model")
+            return geo
+        if pixel_values_semantic is None:
+            raise ValueError("a dual-encoder model needs pixel_values_semantic")
+        sem_dtype = next(self.vision_semantic.parameters()).dtype
+        sem = self.vision_semantic(pixel_values_semantic.to(self.device, sem_dtype)).float()
+        return sem, geo
 
-    def visual_embeds(self, pixel_values: torch.Tensor, visual_override: str | None = None) -> torch.Tensor:
-        """Projected visual tokens [B, N_vis, D_llm]; ``visual_override='zero'`` blanks the image (blind check)."""
+    def visual_embeds(self, pixel_values: torch.Tensor, visual_override: str | None = None,
+                      pixel_values_semantic: torch.Tensor | None = None) -> torch.Tensor:
+        """Projected visual tokens [B, n_visual, D_llm]; ``visual_override='zero'`` blanks the image (blind check)."""
         if visual_override == "zero":
             return torch.zeros(pixel_values.shape[0], self.n_visual, self.llm_hidden, device=self.device)
         if visual_override is not None:
             raise ValueError(f"unknown visual_override {visual_override!r}")
-        return self.projector(self.encode_images(pixel_values))
+        return self.projector(self.encode_images(pixel_values, pixel_values_semantic))
 
     def splice(self, input_ids: torch.Tensor, visual: torch.Tensor) -> torch.Tensor:
         """Text embeddings with the IMAGE_TOKEN_ID positions replaced, row by row, by ``visual``."""
@@ -126,7 +156,8 @@ class StitchedVLM(nn.Module):
         """Final decoder hidden states [B, L, D] (right-padded batches: positions 0..len-1 are exact)."""
         input_ids = batch["input_ids"].to(self.device)
         attention_mask = batch["attention_mask"].to(self.device)
-        embeds = self.splice(input_ids, self.visual_embeds(batch["pixel_values"], visual_override))
+        visual = self.visual_embeds(batch["pixel_values"], visual_override, batch.get("pixel_values_semantic"))
+        embeds = self.splice(input_ids, visual)
         out = self.llm.get_decoder()(inputs_embeds=embeds, attention_mask=attention_mask, use_cache=False)
         return out.last_hidden_state
 
@@ -166,7 +197,8 @@ class StitchedVLM(nn.Module):
         attention_mask = batch["attention_mask"].to(self.device)
         if bool((attention_mask[:, -1] == 0).any()):
             raise ValueError("generate() needs a left-padded batch")
-        embeds = self.splice(input_ids, self.visual_embeds(batch["pixel_values"]))
+        embeds = self.splice(input_ids, self.visual_embeds(batch["pixel_values"], None,
+                                                           batch.get("pixel_values_semantic")))
         return self.llm.generate(inputs_embeds=embeds, attention_mask=attention_mask, use_model_defaults=False,
                                  generation_config=greedy_config(max_new_tokens, eos_token_id, pad_token_id))
 
@@ -322,26 +354,49 @@ def build_vision_tower(cfg: Cfg, device: str, attn_implementation: str | None = 
 
 
 def build_stitched_vlm(cfg: Cfg, device: str):
-    """Returns ``(model, tokenizer, info)`` with both ends frozen and only ``projector.*`` trainable."""
-    tower, n_visual, vinfo = build_vision_tower(cfg, device)
+    """Returns ``(model, tokenizer, info)`` with every frozen part frozen and only ``projector.*`` trainable.
+
+    Dual-encoder configs (``fusion`` present) also build the semantic tower and a ``DualEncoderFusion``
+    whose grids come from the two image sizes / patch sizes: DINOv2 (image_size / patch) / patch_pool per
+    side, SigLIP / CLIP image_size / patch.
+    """
+    tower, n_tower, vinfo = build_vision_tower(cfg, device)
+    semantic, sinfo = None, None
+    if "fusion" in cfg:
+        semantic, sem_grid, sinfo = build_semantic_tower(cfg, device)
     if cfg.run.backend == "tiny_random":
         llm, tokenizer, linfo = build_tiny_llm(cfg)
         llm.to(DTYPES[cfg.llm.dtype])
     else:
         llm, tokenizer, linfo = load_hf_llm(cfg, device)
+    d_llm = llm.get_input_embeddings().weight.shape[1]
     torch.manual_seed(cfg.run.seed)  # projector init depends on run.seed only
-    projector = build_projector(cfg, tower.model.config.hidden_size, llm.get_input_embeddings().weight.shape[1])
+    if semantic is None:
+        projector = build_projector(cfg, tower.model.config.hidden_size, d_llm)
+        # pixel_shuffle_mlp folds f x f patches into one token; cross_attn_resampler always emits num_queries
+        n_visual = projector.num_output_tokens(n_tower)
+    else:
+        side = cfg.vision.image_size // tower.patch_size // cfg.vision.patch_pool  # keep_cls / registers are off
+        geo_grid = (side, side)
+        projector = build_fusion(cfg, semantic.model.config.hidden_size, tower.model.config.hidden_size, d_llm,
+                                 sem_grid, geo_grid)
+        n_visual = projector.num_output_tokens()
+    target_rms = None
     if cfg.projector.output_norm != "none":
-        projector.calibrate(embedding_rms(llm.get_input_embeddings().weight))
-    n_visual = projector.num_output_tokens(n_visual)  # pixel_shuffle_mlp folds f x f patches into one token
+        target_rms = embedding_rms(llm.get_input_embeddings().weight)
+        projector.calibrate(target_rms)
     freeze(llm)
     if not cfg.llm.load_in_4bit:
         llm.to(device)
     projector.to(device=device, dtype=torch.float32)
-    model = StitchedVLM(tower, projector, llm, n_visual)
+    model = StitchedVLM(tower, projector, llm, n_visual, semantic)
     assert_frozen(llm, "llm")
     assert_trainable_exact(model, "projector.")
     info = {"vision": vinfo, "llm": linfo, "n_visual_tokens": n_visual,
-            "projector_params": sum(p.numel() for p in projector.parameters()),
-            "projector_target_rms": None if cfg.projector.output_norm == "none" else float(projector.target_rms)}
+            "projector_params": sum(p.numel() for p in projector.parameters()), "projector_target_rms": target_rms}
+    if semantic is not None:
+        info["vision_semantic"] = sinfo
+        info["fusion"] = {"kind": cfg.fusion.kind, "semantic_grid": list(projector.sem_grid),
+                          "vision_grid": list(projector.geo_grid),
+                          "target_grid": None if projector.target_grid is None else list(projector.target_grid)}
     return model, tokenizer, info

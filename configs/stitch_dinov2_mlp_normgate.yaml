@@ -54,6 +54,7 @@ projector:
   merge_factor: null
   pre_norm: false
   output_norm: rmsnorm_gate  # 每個token先RMS正規化，再乘exp(log_gate)；log_gate初值=log(LLM embedding RMS)
+  resampler: null            # 只有kind=cross_attn_resampler才填
 
 llm:
   model_id: Qwen/Qwen2.5-1.5B-Instruct

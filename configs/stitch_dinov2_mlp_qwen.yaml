@@ -55,6 +55,7 @@ projector:
   merge_factor: null
   pre_norm: false
   output_norm: none          # 不做norm對齊，讓diagnostics看到原始norm比
+  resampler: null            # 只有kind=cross_attn_resampler才填
 
 llm:
   model_id: Qwen/Qwen2.5-1.5B-Instruct
