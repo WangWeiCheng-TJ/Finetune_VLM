@@ -27,6 +27,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import warnings
 import zipfile
@@ -93,7 +94,12 @@ def select_query_keys(annotation: dict, subset: str, categories: list[str], max_
 
 
 def load_xlsx_captions(blob: bytes) -> dict[str, str]:
-    """``captions.xlsx`` -> {``category/defect/file.png``: defect description}."""
+    """``captions.xlsx`` -> {``category/defect/file.png``: defect description}.
+
+    MMAD's ``DS-MVTec/captions.xlsx`` prefixes filenames in four categories (capsule, hazelnut, metal_nut,
+    wood) with ``<global_id>_<cat_id>_`` (e.g. ``capsule/crack/03534_00002_000.png`` -> ``000.png``);
+    stripping leading ``\\d+_`` groups restores the exact 1-to-1 key for all 1,226 defect images.
+    """
     import pandas as pd
 
     with warnings.catch_warnings():  # openpyxl cannot parse this file's print header/footer; cells are unaffected
@@ -106,9 +112,13 @@ def load_xlsx_captions(blob: bytes) -> dict[str, str]:
     for path, text in zip(df["Path"], df["defect description"]):
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"empty defect description for {path!r}")
-        if path in out:
-            raise ValueError(f"duplicate caption row for {path!r}")
-        out[str(path)] = " ".join(text.split())
+        parts = str(path).strip().replace("\\", "/").split("/")
+        if len(parts) >= 3:
+            parts[-1] = re.sub(r"^(?:\d+_)+", "", parts[-1])
+        key = "/".join(parts)
+        if key in out:
+            raise ValueError(f"duplicate caption row for {key!r} (raw {path!r})")
+        out[key] = " ".join(text.split())
     return out
 
 
