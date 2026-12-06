@@ -13,6 +13,11 @@ built by ``stitched_vlm.build_vision_tower`` exactly as in the single-encoder ru
 ``sequence_concat_mlp`` : LayerNorm and an own mlp2 / linear head per branch, then the two token blocks are
                           appended along the sequence, semantic block first: [B, 196 + 256, D_llm]. The
                           grids may differ and nothing is resized ("Sequence Append" in Eagle's comparison).
+``channel_concat_resampler``: the same resize + per-branch LayerNorm + channel concat as
+                          ``channel_concat_mlp`` ([B, 256, 1536] at 224 px), read by one
+                          ``CrossAttentionResampler`` instead of the MLP: Q learnable queries with the 2D
+                          sin-cos code of an s x s anchor grid over the common 16x16 key grid -> [B, Q, D_llm]
+                          (Q = 64 in the Wave 4 config).
 
 The fusion module is assigned to ``StitchedVLM.projector``, so all of its parameters are ``projector.*``
 and the existing freeze contract (only ``projector.*`` trains) covers it unchanged. A token count that
@@ -30,6 +35,7 @@ from src.models.projector import Projector
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
 MODEL_TYPES = {"siglip": "siglip_vision_model", "clip": "clip_vision_model"}
+CHANNEL_CONCAT = ("channel_concat_mlp", "channel_concat_resampler")
 
 
 def resize_token_grid(tokens: torch.Tensor, src: tuple[int, int], dst: tuple[int, int]) -> torch.Tensor:
@@ -90,16 +96,21 @@ class DualEncoderFusion(nn.Module):
     ``pre_norm``: one LayerNorm per branch over that branch's own channels (the two towers' features live
     on different scales; SigLIP's penultimate block output has not been through a final LayerNorm).
     ``head_kind`` / ``hidden_dim`` / ``activation`` / ``output_norm`` configure each ``Projector`` head as in
-    the single-encoder runs (``match_text_rms`` and the gates rescale every head's output tokens).
+    the single-encoder runs (``match_text_rms`` and the gates rescale every head's output tokens);
+    ``channel_concat_resampler`` takes ``head_kind='cross_attn_resampler'`` plus the ``resampler`` settings.
     """
 
     def __init__(self, kind: str, sem_dim: int, geo_dim: int, out_dim: int, sem_grid: tuple[int, int],
                  geo_grid: tuple[int, int], target_grid: tuple[int, int] | None, head_kind: str,
-                 hidden_dim: int | None, activation: str | None, pre_norm: bool, output_norm: str):
+                 hidden_dim: int | None, activation: str | None, pre_norm: bool, output_norm: str,
+                 resampler: dict | None = None):
         super().__init__()
-        if (kind == "channel_concat_mlp") != (target_grid is not None):
-            raise ValueError("channel_concat_mlp needs a target grid; sequence_concat_mlp takes none")
-        if head_kind not in ("mlp2", "linear"):
+        if (kind in CHANNEL_CONCAT) != (target_grid is not None):
+            raise ValueError("channel concat fusion needs a target grid; sequence_concat_mlp takes none")
+        if kind == "channel_concat_resampler":
+            if head_kind != "cross_attn_resampler" or resampler is None:
+                raise ValueError("channel_concat_resampler needs head_kind='cross_attn_resampler' and its settings")
+        elif head_kind not in ("mlp2", "linear"):
             raise ValueError(f"fusion heads are mlp2 or linear, got {head_kind!r}")
         self.kind = kind
         self.sem_grid, self.geo_grid = tuple(sem_grid), tuple(geo_grid)
@@ -108,9 +119,9 @@ class DualEncoderFusion(nn.Module):
         self.norm_geo = nn.LayerNorm(geo_dim) if pre_norm else nn.Identity()
 
         def head(in_dim: int) -> Projector:
-            return Projector(head_kind, in_dim, out_dim, hidden_dim, activation, None, False, output_norm)
+            return Projector(head_kind, in_dim, out_dim, hidden_dim, activation, None, False, output_norm, resampler)
 
-        if kind == "channel_concat_mlp":
+        if kind in CHANNEL_CONCAT:
             self.head = head(sem_dim + geo_dim)
         elif kind == "sequence_concat_mlp":
             self.head_sem, self.head_geo = head(sem_dim), head(geo_dim)
@@ -118,12 +129,12 @@ class DualEncoderFusion(nn.Module):
             raise ValueError(f"unknown fusion kind {kind!r}")
 
     def heads(self) -> list[Projector]:
-        return [self.head] if self.kind == "channel_concat_mlp" else [self.head_sem, self.head_geo]
+        return [self.head] if self.kind in CHANNEL_CONCAT else [self.head_sem, self.head_geo]
 
     def num_output_tokens(self) -> int:
         """Visual tokens per image handed to the LLM."""
-        if self.kind == "channel_concat_mlp":
-            return self.target_grid[0] * self.target_grid[1]
+        if self.kind in CHANNEL_CONCAT:  # resampler: num_queries whatever the grid; MLP: one token per cell
+            return self.head.num_output_tokens(self.target_grid[0] * self.target_grid[1])
         return self.sem_grid[0] * self.sem_grid[1] + self.geo_grid[0] * self.geo_grid[1]
 
     def calibrate(self, target_rms: float) -> None:
@@ -136,10 +147,11 @@ class DualEncoderFusion(nn.Module):
         for name, x, (gh, gw) in (("semantic", sem, self.sem_grid), ("vision", geo, self.geo_grid)):
             if x.shape[1] != gh * gw:
                 raise ValueError(f"{name} branch has {x.shape[1]} tokens, not the declared {gh}x{gw} grid")
-        if self.kind == "channel_concat_mlp":
+        if self.kind in CHANNEL_CONCAT:
             sem = resize_token_grid(sem, self.sem_grid, self.target_grid)  # [B, H*W, D_a]
             geo = resize_token_grid(geo, self.geo_grid, self.target_grid)  # [B, H*W, D_b]
-            return self.head(torch.cat([self.norm_sem(sem), self.norm_geo(geo)], dim=-1))  # [B, H*W, D_llm]
+            # [B, H*W, D_a + D_b] row-major on the common grid -> MLP [B, H*W, D_llm] or resampler [B, Q, D_llm]
+            return self.head(torch.cat([self.norm_sem(sem), self.norm_geo(geo)], dim=-1))
         # sequence append: [B, N_a, D_llm] then [B, N_b, D_llm]
         return torch.cat([self.head_sem(self.norm_sem(sem)), self.head_geo(self.norm_geo(geo))], dim=1)
 
@@ -196,5 +208,6 @@ def build_fusion(cfg: Cfg, sem_dim: int, geo_dim: int, out_dim: int, sem_grid: t
     grid of the section named by ``fusion.align_grid_to``."""
     fu, p = cfg.fusion, cfg.projector
     target = {"vision": geo_grid, "vision_semantic": sem_grid, None: None}[fu.align_grid_to]
+    resampler = None if p.resampler is None else p.resampler.to_dict()
     return DualEncoderFusion(fu.kind, sem_dim, geo_dim, out_dim, sem_grid, geo_grid, target, p.kind, p.hidden_dim,
-                             p.activation, p.pre_norm, p.output_norm)
+                             p.activation, p.pre_norm, p.output_norm, resampler)

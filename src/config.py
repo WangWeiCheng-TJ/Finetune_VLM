@@ -11,6 +11,10 @@ overlay name as suffix, and ``apply_overlay`` returns a record of what changed f
 
 A stitch config may add the pair ``vision_semantic`` (a second frozen tower, SigLIP or CLIP) and
 ``fusion`` (how its tokens are combined with the DINOv2 tokens of ``vision``); both or neither.
+
+A stitch config may also add ``align`` (two-stage training, ``src/engine/stage1_align.py``): Stage 1 trains
+the projector against frozen caption embeddings and the category/defect labels without running the LLM
+decoder; Stage 2 is the usual ``train`` section plus the optional anti-collapse terms of ``align.stage2``.
 """
 from __future__ import annotations
 
@@ -121,9 +125,33 @@ VISION_SEMANTIC = {  # Branch A of a dual-encoder config; ``vision`` (DINOv2) is
     "dtype": F("str", choices=DTYPES),
 }
 FUSION = {
-    "kind": F("str", choices=("channel_concat_mlp", "sequence_concat_mlp")),
+    "kind": F("str", choices=("channel_concat_mlp", "sequence_concat_mlp", "channel_concat_resampler")),
     "align_grid_to": F("str", nullable=True, choices=("vision", "vision_semantic")),  # channel concat only
     "interpolation": F("str", nullable=True, choices=("bilinear",)),                  # channel concat only
+}
+CHANNEL_CONCAT = ("channel_concat_mlp", "channel_concat_resampler")  # fusion kinds that resize onto one grid
+ALIGN_STAGE1 = {  # vision-side alignment: no LLM decoder forward, the projector + a temporary class head train
+    "epochs": F("int"),
+    "batch_size": F("int"),             # images per step; the batch is also the InfoNCE negative set
+    "lr": F("float"),
+    "weight_decay": F("float"),
+    "warmup_ratio": F("float"),
+    "scheduler": F("str", choices=("cosine", "constant")),
+    "grad_clip": F("float"),
+    "contrastive_weight": F("float"),   # symmetric image-caption InfoNCE against frozen embedding-table means
+    "cls_weight": F("float"),           # cross-entropy of the temporary category/defect head
+    "temperature": F("float"),          # fixed InfoNCE temperature (cosine similarity / temperature)
+    "select_by": F("str", choices=("val_loss", "last")),
+    "log_every": F("int"),
+}
+ALIGN_STAGE2 = {  # extra per-micro-batch terms added to the LM loss of ``train``; 0 switches a term off
+    "aux_contrastive_weight": F("float"),  # the Stage 1 InfoNCE on the distinct images of the micro-batch
+    "aux_cosine_weight": F("float"),       # mean cross-image cosine of the pooled projected tokens
+    "aux_cls_weight": F("float"),          # cross-entropy of the frozen Stage 1 class head (anchor)
+}
+ALIGN = {
+    "stage1": F("section", schema=ALIGN_STAGE1),
+    "stage2": F("section", schema=ALIGN_STAGE2),
 }
 LLM = {
     "model_id": F("str"),
@@ -224,6 +252,7 @@ SECTIONS = {
     "run": RUN, "data": DATA, "split": SPLIT, "vision": VISION, "projector": PROJECTOR, "llm": LLM,
     "prompt": PROMPT, "chat": CHAT, "train": TRAIN, "eval": EVAL, "diagnostics": DIAGNOSTICS,
     "probe": PROBE, "native_vlm": NATIVE_VLM, "tiny": TINY, "vision_semantic": VISION_SEMANTIC, "fusion": FUSION,
+    "align": ALIGN,
 }
 REQUIRED_BY_KIND = {
     "stitch": ("run", "data", "split", "vision", "projector", "llm", "prompt", "chat", "train", "eval",
@@ -231,7 +260,8 @@ REQUIRED_BY_KIND = {
     "linear_probe": ("run", "data", "split", "vision", "probe"),
     "native_vlm": ("run", "data", "split", "native_vlm", "prompt", "eval"),
 }
-OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion")}  # the dual-encoder pair (validated together)
+# the dual-encoder pair (validated together) and the two-stage alignment block
+OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion", "align")}
 
 
 class Cfg:
@@ -389,12 +419,15 @@ def _cross_checks(c: dict) -> None:
         raise ConfigError("sections vision_semantic and fusion must appear together (dual-encoder stitch)")
     if "fusion" in c:
         fu, vs = c["fusion"], c["vision_semantic"]
-        if fu["kind"] == "channel_concat_mlp" and (fu["align_grid_to"] is None or fu["interpolation"] is None):
-            raise ConfigError("fusion.kind=channel_concat_mlp needs align_grid_to and interpolation")
+        if fu["kind"] in CHANNEL_CONCAT and (fu["align_grid_to"] is None or fu["interpolation"] is None):
+            raise ConfigError(f"fusion.kind={fu['kind']} needs align_grid_to and interpolation")
         if fu["kind"] == "sequence_concat_mlp" and (fu["align_grid_to"] is not None or fu["interpolation"] is not None):
             raise ConfigError("fusion.kind=sequence_concat_mlp appends both grids unchanged: align_grid_to and "
                               "interpolation must be null")
-        if c["projector"]["kind"] not in ("mlp2", "linear"):
+        if fu["kind"] == "channel_concat_resampler":
+            if c["projector"]["kind"] != "cross_attn_resampler":
+                raise ConfigError("fusion.kind=channel_concat_resampler needs projector.kind=cross_attn_resampler")
+        elif c["projector"]["kind"] not in ("mlp2", "linear"):
             raise ConfigError("dual-encoder fusion heads take projector.kind mlp2 or linear")
         if c["vision"]["keep_cls"] or c["vision"]["keep_registers"]:
             raise ConfigError("dual vision encoders need a pure patch grid: vision.keep_cls=false and "
@@ -403,6 +436,26 @@ def _cross_checks(c: dict) -> None:
             raise ConfigError("vision_semantic.feature_layer counts blocks from the end and must be negative")
         if len(vs["image_mean"]) != 3 or len(vs["image_std"]) != 3:
             raise ConfigError("vision_semantic.image_mean/image_std need exactly 3 values")
+
+    if "align" in c:
+        s1, s2 = c["align"]["stage1"], c["align"]["stage2"]
+        for key in ("epochs", "batch_size", "log_every"):
+            if s1[key] < 1:
+                raise ConfigError(f"align.stage1.{key} must be >= 1")
+        if s1["batch_size"] < 2:
+            raise ConfigError("align.stage1.batch_size must be >= 2 (InfoNCE needs in-batch negatives)")
+        if s1["lr"] <= 0 or s1["temperature"] <= 0:
+            raise ConfigError("align.stage1.lr and align.stage1.temperature must be positive")
+        weights = {f"stage1.{k}": s1[k] for k in ("contrastive_weight", "cls_weight")}
+        weights.update({f"stage2.{k}": v for k, v in s2.items()})
+        negative = [k for k, v in weights.items() if v < 0]
+        if negative:
+            raise ConfigError(f"align weights must be >= 0: {negative}")
+        if s1["contrastive_weight"] + s1["cls_weight"] == 0:
+            raise ConfigError("align.stage1 needs contrastive_weight > 0 or cls_weight > 0")
+        if s2["aux_cls_weight"] > 0 and s1["cls_weight"] == 0:
+            raise ConfigError("align.stage2.aux_cls_weight > 0 anchors to the Stage 1 class head, which only "
+                              "trains when align.stage1.cls_weight > 0")
 
     if "llm" in c:
         llm = c["llm"]

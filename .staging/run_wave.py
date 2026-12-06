@@ -20,7 +20,7 @@ def main() -> int:
     parser.add_argument("--brief", required=True, help="Path to brief markdown file")
     parser.add_argument("--log", required=True, help="Path to output log file")
     parser.add_argument("--model", default="opus")
-    parser.add_argument("--effort", default="max")
+    parser.add_argument("--effort", default="high")
     parser.add_argument("--workdir", default=r"d:\Github\Finetune_VLM")
     args = parser.parse_args()
 
@@ -36,11 +36,9 @@ def main() -> int:
     prompt = (
         f"請立即用 Read 讀取 `{brief_path.as_posix()}` 的完整規格書，"
         f"並讀取 `D:/Github/work-style/writing-style/SKILL.md`、`banned.md`、`lexicon.md`、"
-        f"`D:/Github/work-style/coding-workflow/SKILL.md`、`research.md`、`lessons.md`。"
-        f"接著在 `{Path(args.workdir).as_posix()}` 直接執行到底（不需停下等確認）："
-        f"完成公開瑕疵+Caption資料集與模型實證查核、無廢話文獻與1頁research_brief、"
-        f"Frozen預訓練DINOv2 + 2層MLP Projector + Frozen LLM 拼貼架構、三大卡關診斷器（Norm/Cosine坍縮、Image-Swap敏感度、DINOv2 Linear Probe上界）、"
-        f"Colab上傳/GPU執行/拉回腳本與 `.ipynb`、以及本地 CPU 單元測試與冒煙測試 100% 通過並 git commit！"
+        f"`D:/Github/work-style/coding-workflow/SKILL.md`、`lessons.md`。"
+        f"接著在 `{Path(args.workdir).as_posix()}` 嚴格依照規格書直接執行到底（不需停下等確認），"
+        f"完成所有實作、文件更新、本地 CPU Pytest 100% 通過（0 warnings）並乾淨 git commit！"
     )
 
     cmd = [

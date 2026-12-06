@@ -11,6 +11,8 @@ non-zero exit code; ``colab_runner.py`` records it as a skipped run and moves on
 Artifacts of a stitch run (all listed with SHA256 in the manifest): ``projector.pt`` (the only
 trained weights), ``predictions.jsonl``, ``train_steps.jsonl`` (per optimizer step),
 ``diagnostics_arrays.npz`` (per-image norms / cosines and per-sample swap ΔNLL), ``batch_summary``.
+A two-stage run (``align`` section) adds ``stage1_steps.jsonl``, ``stage1_projector.pt`` and
+``stage1_cls_head.pt``; its ``freeze_audit`` spans Stage 1 start to Stage 2 end.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 from torch.utils.data import DataLoader
 
 from src.config import Cfg, config_sha256, load_config, load_config_with_overlays
@@ -35,8 +38,10 @@ from src.engine.diagnostics import (collect_tokens, cosine_report, diagnose_samp
                                     norm_report, pooled_cosine_matrix, verdict)
 from src.engine.evaluator import (NativeVLMScorer, StitchedScorer, caption_metrics, evaluate_samples,
                                   load_native_vlm)
+from src.engine.stage1_align import Stage2Aux, build_targets, train_stage1
 from src.engine.trainer import save_projector, train_projector
 from src.models.dinov2_probe import extract_features, knn_captions, run_probe
+from src.models.freeze_guard import assert_trainable_exact, freeze_audit, frozen_digests
 from src.models.stitched_vlm import build_stitched_vlm, build_vision_tower
 from src.utils.manifest import RunManifest, git_info, sha256_file
 
@@ -120,6 +125,44 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
 
+def run_stage1(cfg: Cfg, model, tokenizer, splits, records, image_root: Path, out_dir: Path, manifest: RunManifest,
+               log) -> dict:
+    """Stage 1 of a two-stage run on the train / val images (one item per image, test never enters).
+
+    Takes the frozen-part digests before anything trains (compared again after Stage 2), builds the caption
+    targets and the temporary class head, trains, saves both checkpoints and returns the digests, the Stage 2
+    auxiliary loss (None when every ``align.stage2`` weight is 0) and the record for ``metrics.stage1``.
+    """
+    digests_start = frozen_digests(model.frozen_parts())
+    s1 = cfg.align.stage1
+    stage1_records = splits["train"] + splits["val"]
+    targets = build_targets(model.llm, tokenizer, stage1_records, records)
+    manifest.record_count("stage1_caption_targets", len(stage1_records), len(targets.group))
+    torch.manual_seed(cfg.run.seed)  # head init depends on run.seed only
+    head = nn.Linear(model.llm_hidden, len(targets.classes)).to(model.device)
+    semantic_view = cfg.vision_semantic if "vision_semantic" in cfg else None
+    train_ds = ImageRecordDataset(splits["train"], image_root, cfg.vision, semantic_view)
+    val_ds = ImageRecordDataset(splits["val"], image_root, cfg.vision, semantic_view)
+    steps_path = out_dir / "stage1_steps.jsonl"
+    result = train_stage1(model, head, train_ds, val_ds, targets, s1, cfg.run.seed, log, steps_path)
+    for epoch, seen in enumerate(result["samples_per_epoch"]):
+        manifest.record_count(f"stage1_train_epoch{epoch}_samples", len(train_ds), seen)
+    for epoch, seen in enumerate(result["val_samples_per_epoch"]):
+        manifest.record_count(f"stage1_val_epoch{epoch}_samples", len(val_ds), seen)
+    manifest.add_artifact("stage1_steps", steps_path, out_dir)
+    meta = {"kind": cfg.projector.kind, "stage": 1, "config_sha256": config_sha256(cfg)}
+    save_projector(model.projector, out_dir / "stage1_projector.pt", meta)
+    manifest.add_artifact("stage1_projector", out_dir / "stage1_projector.pt", out_dir)
+    save_projector(head, out_dir / "stage1_cls_head.pt", {**meta, "classes": targets.classes})
+    manifest.add_artifact("stage1_cls_head", out_dir / "stage1_cls_head.pt", out_dir)
+    s2 = cfg.align.stage2
+    aux = None if not any(s2.to_dict().values()) else Stage2Aux(targets, head, s2, s1.temperature)
+    record = {k: result[k] for k in ("history", "optimizer_steps", "best_val_align_loss", "freeze_audit")}
+    record.update(n_classes=len(targets.classes), n_caption_targets=int(targets.vectors.shape[0]),
+                  stage2_aux=s2.to_dict())
+    return {"digests_start": digests_start, "aux": aux, "record": record}
+
+
 def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest, log):
     """Train the projector, evaluate on ``eval.split``, run the three diagnostics, record everything.
 
@@ -142,8 +185,11 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
         for s in ds.samples:
             ds.encode_sample(s)
     train_ds, val_ds = make_dataset(samples["train"], True), make_dataset(samples["val"], True)
+    stage1 = None
+    if "align" in cfg:  # two-stage run: Stage 1 alignment first, its projector is where Stage 2 starts
+        stage1 = run_stage1(cfg, model, tokenizer, splits, records, image_root, out_dir, manifest, log)
     meta = {"kind": cfg.projector.kind, "fusion": cfg.fusion.kind if "fusion" in cfg else None,
-            "n_visual_tokens": model.n_visual, "config_sha256": config_sha256(cfg)}
+            "n_visual_tokens": model.n_visual, "two_stage": stage1 is not None, "config_sha256": config_sha256(cfg)}
     steps_path = out_dir / "train_steps.jsonl"
 
     def save_best(epoch: int, val_nll: float, projector) -> None:
@@ -151,12 +197,19 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
         log(f"saved projector checkpoint (epoch {epoch}, val_nll {val_nll:.4f})")
 
     result = train_projector(model, train_ds, val_ds, cfg.train, tokenizer.pad_token_id, cfg.run.seed, log,
-                             step_log_path=steps_path, on_epoch_best=save_best)
+                             step_log_path=steps_path, on_epoch_best=save_best,
+                             aux_loss=None if stage1 is None else stage1["aux"])
     for epoch, seen in enumerate(result["samples_per_epoch"]):
         manifest.record_count(f"train_epoch{epoch}_samples", len(train_ds), seen)
     for epoch, seen in enumerate(result["val_samples_per_epoch"]):
         manifest.record_count(f"val_epoch{epoch}_samples", len(val_ds), seen)
-    manifest.set("freeze_audit", result["freeze_audit"])
+    if stage1 is None:
+        manifest.set("freeze_audit", result["freeze_audit"])
+    else:  # both stages: digests from before Stage 1 against the state after Stage 2 (raises on any change)
+        assert_trainable_exact(model, "projector.")
+        overall = freeze_audit(stage1["digests_start"], frozen_digests(model.frozen_parts()))
+        manifest.set("freeze_audit", {**overall, "scope": "stage1_start_to_stage2_end",
+                                      "stage1": stage1["record"]["freeze_audit"], "stage2": result["freeze_audit"]})
     if not steps_path.exists():
         _write_jsonl(steps_path, result["step_log"])
     manifest.add_artifact("train_steps", steps_path, out_dir)
@@ -199,9 +252,12 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
              swap_sample_id=np.asarray([s["sample_id"] for s in diag]),
              **{f"swap_delta_{mode}": v for mode, v in swap_deltas.items()})  # [S] per mode
     manifest.add_artifact("diagnostics_arrays", out_dir / "diagnostics_arrays.npz", out_dir)
-    manifest.set("metrics", {"eval": metrics, "train": {k: result[k] for k in ("history", "optimizer_steps",
-                                                                               "overflow_skips", "best_val_nll")},
-                             "probe": {k: v for k, v in probe.items() if k != "test_predictions"}})
+    metrics_rec = {"eval": metrics, "train": {k: result[k] for k in ("history", "optimizer_steps", "overflow_skips",
+                                                                     "best_val_nll")},
+                   "probe": {k: v for k, v in probe.items() if k != "test_predictions"}}
+    if stage1 is not None:
+        metrics_rec["stage1"] = {k: v for k, v in stage1["record"].items() if k != "freeze_audit"}
+    manifest.set("metrics", metrics_rec)
     summary = summarize_batch(preds, eval_samples, list(cfg.eval.keywords.location),
                               list(cfg.eval.keywords.morphology), SUMMARY_TOP_K)
     (out_dir / "batch_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")

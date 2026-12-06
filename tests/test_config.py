@@ -24,7 +24,10 @@ def test_every_committed_config_validates(name):
 def test_expected_config_set_exists():
     assert {"stitch_dinov2_mlp_qwen.yaml", "stitch_dinov2_linear_ablation.yaml", "sanity_permuted_captions.yaml",
             "baseline_dinov2_linear_probe.yaml", "baseline_native_vlm_zero.yaml",
-            "stitch_dinov2_pixelshuffle_hires.yaml", "stitch_dinov2_mlp_normgate.yaml"} <= set(ALL_CONFIGS)
+            "stitch_dinov2_pixelshuffle_hires.yaml", "stitch_dinov2_mlp_normgate.yaml",
+            "stitch_dinov2_resampler.yaml", "stitch_dual_siglip_dinov2_concat.yaml", "stitch_dual_eagle_style_seq.yaml",
+            "stitch_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_hires518_2stage.yaml",
+            "stitch_dual_siglip_dinov2_resampler_2stage.yaml"} <= set(ALL_CONFIGS)
     assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml"} <= set(OVERLAYS)
 
 

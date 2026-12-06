@@ -49,7 +49,8 @@ def test_notebook_runs_the_brief_order_and_picks_precision_by_capability():
 CN = r"[\u4e00-\u9fff]"
 
 
-@pytest.mark.parametrize("doc", ["docs/literature_review.md", "docs/research_brief.md", "README.md"])
+@pytest.mark.parametrize("doc", ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
+                                 "README.md"])
 def test_docs_have_no_space_between_chinese_and_latin(doc):
     """Prose only: code fences are skipped, and headings keep the "5.1 標題" numbering style."""
     offenders, in_code = [], False
@@ -64,7 +65,8 @@ def test_docs_have_no_space_between_chinese_and_latin(doc):
     assert offenders == []
 
 
-@pytest.mark.parametrize("doc", ["docs/literature_review.md", "docs/research_brief.md", "README.md"])
+@pytest.mark.parametrize("doc", ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
+                                 "README.md"])
 def test_docs_avoid_the_banned_vocabulary(doc):
     text = (REPO / doc).read_text(encoding="utf-8").lower()
     banned = ["delve", "leverage", "pivotal", "crucial", "seamless", "paradigm shift", "moreover", "furthermore",

@@ -12,6 +12,9 @@ Guards (all raise, none are logged-and-continued):
 - per-tensor SHA256 digests of every frozen part (``model.frozen_parts()``: the DINOv2 tower, the
   SigLIP / CLIP tower of a dual-encoder model, the LLM) are taken before and after training and must
   be identical; a mismatch names the part and the tensors that changed.
+
+``aux_loss`` (two-stage runs, ``stage1_align.Stage2Aux``) adds a per-micro-batch term to the LM loss; the
+logged ``loss``, the epoch means and model selection stay on the LM answer NLL alone.
 """
 from __future__ import annotations
 
@@ -54,7 +57,7 @@ def mean_answer_nll(model, loader: DataLoader) -> tuple[float, int]:
 
 
 def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed: int, log=print,
-                    step_log_path: str | Path | None = None, on_epoch_best=None) -> dict:
+                    step_log_path: str | Path | None = None, on_epoch_best=None, aux_loss=None) -> dict:
     """Train ``model.projector`` in place. Returns history, per-step log, sample counts and the freeze audit.
 
     One optimizer step = ``train.grad_accum`` micro-batches (the last step of an epoch may use fewer).
@@ -62,6 +65,7 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     validation answer NLL; ``last`` keeps the final state. Test data never enters this function.
     When ``step_log_path`` is set, each optimizer step is streamed and flushed to disk; ``on_epoch_best``
     (if provided) is called with ``(epoch, val_nll, model.projector)`` whenever the tracked checkpoint updates.
+    ``aux_loss(model, batch) -> (loss, parts)`` is added to every micro-batch's LM loss before backward.
     """
     precision = train_cfg.precision
     # including_emulation=False: a T4 "supports" bf16 only through slow emulation, which must not pass
@@ -90,13 +94,21 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     samples_per_epoch, val_samples_per_epoch = [], []
     for epoch in range(train_cfg.epochs):
         model.train()  # projector only; StitchedVLM.train keeps both frozen ends in eval mode
-        seen, micro, running, window = 0, 0, 0.0, []
+        seen, micro, running, window, aux_running, aux_window = 0, 0, 0.0, [], 0.0, []
         opt.zero_grad(set_to_none=True)
         for batch in train_loader:
             loss = model.loss(batch)  # token-mean answer NLL of this micro-batch, fp32
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss {float(loss)} at epoch {epoch} step {step}")
-            scaler.scale(loss / train_cfg.grad_accum).backward()
+            total = loss
+            if aux_loss is not None:
+                aux, _ = aux_loss(model, batch)
+                if not torch.isfinite(aux):
+                    raise FloatingPointError(f"non-finite auxiliary loss {float(aux)} at epoch {epoch} step {step}")
+                total = loss + aux
+                aux_running += float(aux)
+                aux_window.append(float(aux))
+            scaler.scale(total / train_cfg.grad_accum).backward()
             seen += len(batch["samples"])
             micro += 1
             running += float(loss)
@@ -127,12 +139,14 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
                 step_rec = {"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
                             "grad_norm": grad_norm if math.isfinite(grad_norm) else None,  # inf on fp16 overflow
                             "skipped": bool(skipped)}
+                if aux_loss is not None:
+                    step_rec["aux_loss"] = sum(aux_window) / len(aux_window)
                 step_log.append(step_rec)
                 if step_log_path is not None:
                     with open(step_log_path, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(step_rec, ensure_ascii=False) + "\n")
                         fh.flush()
-                window = []
+                window, aux_window = [], []
                 if step % train_cfg.log_every == 0:
                     log(f"epoch {epoch} step {step}/{total_steps} loss {running / micro:.4f} lr {lr_used:.2e}")
         if seen != len(train_ds):
@@ -147,6 +161,8 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
             raise FloatingPointError(f"non-finite validation NLL {val_nll} after epoch {epoch}")
         history.append({"epoch": epoch, "train_loss_mean": running / max(1, micro), "val_nll": val_nll,
                         "optimizer_steps": step})
+        if aux_loss is not None:
+            history[-1]["train_aux_loss_mean"] = aux_running / max(1, micro)
         log(f"epoch {epoch} done: train {running / max(1, micro):.4f} val {val_nll:.4f}")
         if train_cfg.select_by == "val_loss" and val_nll < best_val:
             best_val, best_state = val_nll, copy.deepcopy(model.projector.state_dict())

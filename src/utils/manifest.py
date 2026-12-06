@@ -139,4 +139,13 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
                       or audit.get(f"{p}_sha256_before") != audit.get(f"{p}_sha256_after")]
             if differ:
                 problems.append(f"freeze audit digests differ before/after training: {differ}")
+        if "align" in manifest["config"]:  # two-stage run: the audit must span both stages
+            if not audit or audit.get("scope") != "stage1_start_to_stage2_end":
+                problems.append("two-stage run without a freeze audit from Stage 1 start to Stage 2 end")
+            elif not (audit["stage1"].get("passed") and audit["stage2"].get("passed")):
+                problems.append("two-stage run with a failed per-stage freeze audit")
+            missing_art = [a for a in ("stage1_steps", "stage1_projector", "stage1_cls_head")
+                           if a not in manifest["artifacts"]]
+            if missing_art:
+                problems.append(f"two-stage run without Stage 1 artifacts {missing_art}")
     return problems

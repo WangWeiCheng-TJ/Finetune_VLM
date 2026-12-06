@@ -5,6 +5,7 @@
 - 文獻與動機：`docs/literature_review.md`
 - 1頁規格(含最簡Baseline、反面證據、Kill Shot)：`docs/research_brief.md`
 - 架構、Tensor shape契約與判讀規則：`.staging/design_brief.md`
+- Wave 3全量10組結果、三個發現與Wave 4兩階段對齊的設計動機：`docs/wave3_results_analysis.md`
 
 ## 1. 本地跑測試
 
@@ -37,7 +38,7 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。
 8. 整個session(含圖)壓成`runs/<session>.zip`存回Drive。
 
-`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線、518px pixel-shuffle與norm-gate三組。
+`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)。
 
 ## 4. 拉回與報告
 
@@ -62,10 +63,17 @@ D:\Program\envs\pytorch\python.exe colab/plot_diagnostics.py session --session-d
 | `configs/baseline_native_vlm_zero.yaml` | 不訓練的Qwen2.5-VL-3B-Instruct |
 | `configs/stitch_dinov2_pixelshuffle_hires.yaml` | 518px + 2×2 pixel shuffle(1369→361個token) |
 | `configs/stitch_dinov2_mlp_normgate.yaml` | Projector輸出RMSNorm + 可學習gate，初值對齊LLM詞表RMS |
+| `configs/stitch_dinov2_resampler.yaml` | 64-query Cross-Attention Resampler + 2D sin-cos位置(256→64個token) |
+| `configs/stitch_dual_siglip_dinov2_concat.yaml` | SigLIP 14×14插值到16×16，與DINOv2沿channel串接後接2層MLP |
+| `configs/stitch_dual_eagle_style_seq.yaml` | SigLIP與DINOv2各接一顆MLP，沿序列串接(196 + 256個token) |
+| `configs/stitch_dinov2_resampler_2stage.yaml` | Wave 4：Resampler + 兩階段對齊(`align` section)，其餘與`stitch_dinov2_resampler.yaml`相同 |
+| `configs/stitch_dinov2_resampler_hires518_2stage.yaml` | Wave 4：518px(37×37個patch) → 64-token Resampler + 兩階段對齊 |
+| `configs/stitch_dual_siglip_dinov2_resampler_2stage.yaml` | Wave 4：SigLIP + DINOv2沿channel串接成`[B, 256, 1536]` → 64-token Resampler + 兩階段對齊 |
 | `configs/overlays/*.yaml` | 計畫中的變體(`quick_subset`、`bf16`、`toy_tiny`)；run名稱帶overlay後綴，改動列進`deviations` |
 
 ## 規則
 
 - 影響結果的參數全在`configs/*.yaml`，`src/config.py`不補預設值，缺欄位、多欄位、型別錯都直接報錯。
 - 只有`projector.*`可訓練；DINOv2與LLM的每個tensor在訓練前後做SHA256比對，任一位元改變就讓run失敗。
+- 兩階段run(`align` section)：Stage 1只跑凍結視覺塔與Projector(LLM decoder被hook擋住，一旦呼叫就報錯)，用caption在凍結詞表上的平均embedding做InfoNCE、加一個只在Stage 1存在的86類分類頭；Stage 2從Stage 1的Projector接著跑原本的LM loss，另加`align.stage2`的防坍縮項。凍結稽核從Stage 1開始前比到Stage 2結束後，`verify_manifest`會檢查這個範圍與3個Stage 1 artifact。
 - 卡住的run整個跳過並在`colab_session.json`記原因；不在run內跳樣本，也不用try/except吞錯。實際處理樣本數與預期不符就assert失敗。
