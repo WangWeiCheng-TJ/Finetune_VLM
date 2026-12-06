@@ -100,10 +100,14 @@ def _softmax(logprobs: dict[str, float]) -> dict[str, float]:
 
 
 def label_space_from_manifest(m: dict) -> dict[str, list[str]]:
-    """category -> sorted defect names, from the labels the manifest lists for train / val / test."""
+    """category -> sorted defect names, from the labels the manifest lists for train / val / test (the held-out
+    types of a Wave 6 run are left out: they were never classify options)."""
+    held = set((m["data"].get("holdout") or {}).get("held_out_defects", []))
     space: dict[str, set[str]] = {}
     for labels in m["data"]["split_labels"].values():
         for lab in labels:
+            if lab in held:
+                continue
             cat, defect = lab.split("/", 1)
             space.setdefault(cat, set()).add(defect)
     return {c: sorted(v) for c, v in space.items()}
@@ -122,6 +126,11 @@ def parse_classify(m: dict, rows: list[dict]) -> dict[str, dict]:
         rid = r["sample_id"].rsplit("::", 1)[0]
         cat, defect = r["label"].split("/", 1)
         options = classify_options(rid, cat, space, seed)
+        if r["answer"] is None:  # Wave 6 held-out type: no option is correct, 'good' is the escape
+            probs = _softmax(r["letter_logprobs"])
+            out[rid] = {"label": r["label"], "category": cat, "predicted_label": f"{cat}/{options[r['predicted']]}",
+                        "correct": False, "p_pred": probs[r["predicted"]], "p_true": None, "held_out": True}
+            continue
         if options[r["answer"]] != defect:
             raise ValueError(f"{m['run_name']}: rebuilt classify options of {rid} put {defect!r} under a different "
                              f"letter than the recorded answer {r['answer']!r}")
@@ -131,7 +140,8 @@ def parse_classify(m: dict, rows: list[dict]) -> dict[str, dict]:
                     "p_true": probs[r["answer"]]}
     if out:
         y_true = [v["label"] for v in out.values()]
-        f1 = macro_f1(y_true, [v["predicted_label"] for v in out.values()], sorted(set(y_true)))
+        answerable = sorted({v["label"] for v in out.values() if not v.get("held_out")})
+        f1 = macro_f1(y_true, [v["predicted_label"] for v in out.values()], answerable)
         recorded = m["metrics"]["eval"]["classify"]["macro_f1"]
         if abs(f1 - recorded) > F1_TOLERANCE:
             raise ValueError(f"{m['run_name']}: Macro-F1 from rebuilt labels {f1} != recorded {recorded}")

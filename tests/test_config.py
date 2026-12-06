@@ -6,7 +6,7 @@ import copy
 import pytest
 import yaml
 
-from conftest import CONFIGS, TOY_OVERLAY, raw_config, toy_raw
+from conftest import CONFIGS, MAIN as MAIN_NAME, REPO, TOY_OVERLAY, raw_config, toy_raw
 from src.config import (ConfigError, apply_overlay, config_sha256, data_signature, load_config,
                         load_config_with_overlays, read_yaml, validate_config)
 from src.data.toy_mmad import make_toy_mmad
@@ -28,8 +28,10 @@ def test_expected_config_set_exists():
             "stitch_dinov2_resampler.yaml", "stitch_dual_siglip_dinov2_concat.yaml", "stitch_dual_eagle_style_seq.yaml",
             "stitch_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_hires518_2stage.yaml",
             "stitch_dual_siglip_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_lora.yaml",
-            "stitch_dinov2_resampler_2stage_lora.yaml"} <= set(ALL_CONFIGS)
-    assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml"} <= set(OVERLAYS)
+            "stitch_dinov2_resampler_2stage_lora.yaml", "unseen_dinov2_resampler_hires518_2stage.yaml",
+            "unseen_dinov2_resampler_hires518_2stage_lora.yaml"} <= set(ALL_CONFIGS)
+    assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml", "toy_unseen.yaml", "seed1.yaml",
+            "seed2.yaml"} <= set(OVERLAYS)
 
 
 def test_ablation_and_sanity_differ_from_main_only_where_intended():
@@ -62,7 +64,7 @@ def test_toy_overlay_pins_the_fixture_annotation_hash(tmp_path):
     assert b"\r" not in toy["annotation"].read_bytes()  # LF bytes on Windows too, so the pin holds on Colab
 
 
-@pytest.mark.parametrize("overlay", ["quick_subset.yaml", "bf16.yaml"])
+@pytest.mark.parametrize("overlay", ["quick_subset.yaml", "bf16.yaml", "seed1.yaml", "seed2.yaml"])
 @pytest.mark.parametrize("name", ALL_CONFIGS)
 def test_real_overlays_apply_to_every_config(overlay, name):
     cfg, records = load_config_with_overlays(CONFIGS / name, [CONFIGS / "overlays" / overlay])
@@ -158,6 +160,52 @@ def test_optional_llm_lora_is_absent_from_every_pre_wave5_config():
         raw = raw_config(name)
         if "llm" in raw:
             assert ("lora" in raw["llm"]) == name.endswith("_lora.yaml"), name
+
+
+HOLDOUT_CONFIGS = [n for n in ALL_CONFIGS if n.startswith("unseen_")]
+
+
+def test_holdout_defects_only_in_the_wave6_configs():
+    assert len(HOLDOUT_CONFIGS) == 2
+    for name in ALL_CONFIGS:  # the 16 earlier configs have no such field, so their config hashes are unchanged
+        raw = raw_config(name)
+        assert ("holdout_defects" in raw["split"]) == (name in HOLDOUT_CONFIGS), name
+        assert ("unseen_eval" in raw) == (name in HOLDOUT_CONFIGS), name
+
+
+@pytest.mark.parametrize("name", HOLDOUT_CONFIGS)
+def test_wave6_configs_take_the_toy_unseen_overlay(name):
+    cfg, records = load_config_with_overlays(CONFIGS / name, [TOY_OVERLAY, CONFIGS / "overlays" / "toy_unseen.yaml"])
+    h = cfg.split.holdout_defects
+    assert cfg.run.backend == "tiny_random" and cfg.run.name == f"{name[:-5]}__toy_tiny__toy_unseen"
+    assert h.mode == "one_per_category" and h.min_defects_in_category == 2 and h.logical_labels == ["widget/hole"]
+    assert records[1]["applied"]["split"] == {"holdout_defects": {"min_defects_in_category": 2,
+                                                                  "logical_labels": ["widget/hole"]}}
+
+
+def test_toy_unseen_overlay_cannot_apply_to_a_config_without_holdout():
+    with pytest.raises(ConfigError, match="unknown field split.holdout_defects"):
+        load_config_with_overlays(CONFIGS / MAIN_NAME, [CONFIGS / "overlays" / "toy_unseen.yaml"])
+
+
+def test_seed_overlays_only_change_run_seed():
+    for s in (1, 2):
+        cfg, (rec,) = load_config_with_overlays(CONFIGS / HOLDOUT_CONFIGS[0], [CONFIGS / "overlays" / f"seed{s}.yaml"])
+        assert rec["applied"] == {"run": {"seed": s}} and cfg.run.name.endswith(f"__seed{s}")
+        base = load_config(CONFIGS / HOLDOUT_CONFIGS[0]).to_dict()
+        merged = cfg.to_dict()
+        for d in (base, merged):
+            d["run"].pop("seed"), d["run"].pop("name")
+        assert merged == base  # split.seed and the held-out block stay locked across the 3 seeds
+
+
+def test_colab_runner_adds_toy_unseen_only_to_holdout_configs():
+    from colab.colab_runner import TOY_UNSEEN_OVERLAY, overlays_for
+
+    base = ["configs/overlays/toy_tiny.yaml"]
+    assert overlays_for(REPO, f"configs/{HOLDOUT_CONFIGS[0]}", base, toy=True) == base + [TOY_UNSEEN_OVERLAY]
+    assert overlays_for(REPO, f"configs/{MAIN_NAME}", base, toy=True) == base
+    assert overlays_for(REPO, f"configs/{HOLDOUT_CONFIGS[0]}", base, toy=False) == base
 
 
 def test_llm_lora_must_be_complete_when_present():

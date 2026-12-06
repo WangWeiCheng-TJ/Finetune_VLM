@@ -1,0 +1,4 @@
+# 3-seed重複跑：只改run.seed(訓練初始化與資料順序)，split.seed與held-out清單不變，test影像相同才能成對比較。
+# run名稱自動加__seed1；改動記進run_manifest.json的overlays與deviations。裁決準則5用src.engine.unseen_eval aggregate合併。
+run:
+  seed: 1

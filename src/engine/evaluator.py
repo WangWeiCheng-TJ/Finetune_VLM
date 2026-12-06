@@ -278,13 +278,18 @@ def evaluate_samples(scorer, samples: list[dict], eval_cfg) -> tuple[dict, list[
         if task == "classify":
             y_true = [s["label"] for s in items]
             y_pred = [f"{s['category']}/{s['options'][preds[s['sample_id']]]}" for s in items]
-            labels = sorted(set(y_true))
+            # Macro-F1 over the labels a sample can answer: a held-out (Wave 6) image has answer None and only
+            # counts as a false positive of whatever seen label it was put under
+            labels = sorted({s["label"] for s in items if s["answer"] is not None})
             anomalous_pred = [p.split("/", 1)[1] != "good" for p in y_pred]
             metrics["classify"] = {
                 "macro_f1": macro_f1(y_true, y_pred, labels), "accuracy": accuracy(y_true, y_pred),
                 "anomaly_accuracy": accuracy([s["is_anomalous"] for s in items], anomalous_pred),
                 "majority_class_accuracy": Counter(y_true).most_common(1)[0][1] / len(y_true),
             }
+            n_unseen = sum(s["answer"] is None for s in items)
+            if n_unseen:
+                metrics["classify"]["n_held_out_samples"] = n_unseen
         else:
             per_type: dict[str, list[bool]] = {}
             answers: dict[str, Counter] = {}

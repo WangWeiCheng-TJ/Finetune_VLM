@@ -46,11 +46,25 @@ def test_notebook_runs_the_brief_order_and_picks_precision_by_capability():
     assert "configs/overlays/quick_subset.yaml" in text and "'--toy'" in text
 
 
+def test_notebook_has_the_wave6_switch_and_preflight():
+    _, codes = code_cells()
+    text = "\n".join(codes)
+    assert "RUN_WAVE6 = False" in text
+    preflight = next(c for c in codes if c.startswith("PREFLIGHT = []"))
+    for name in ("unseen_dinov2_resampler_hires518_2stage.yaml", "unseen_dinov2_resampler_hires518_2stage_lora.yaml"):
+        assert f"configs/{name}" in preflight
+    assert "configs/overlays/seed1.yaml" in text and "configs/overlays/seed2.yaml" in text
+    assert "src.engine.unseen_eval" in text and "aggregate" in text
+
+
 CN = r"[\u4e00-\u9fff]"
 
 
-@pytest.mark.parametrize("doc", ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
-                                 "README.md"])
+DOCS = ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
+        "docs/wave6_unseen_protocol.md", "README.md"]
+
+
+@pytest.mark.parametrize("doc", DOCS)
 def test_docs_have_no_space_between_chinese_and_latin(doc):
     """Prose only: code fences are skipped, and headings keep the "5.1 標題" numbering style."""
     offenders, in_code = [], False
@@ -65,8 +79,7 @@ def test_docs_have_no_space_between_chinese_and_latin(doc):
     assert offenders == []
 
 
-@pytest.mark.parametrize("doc", ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
-                                 "README.md"])
+@pytest.mark.parametrize("doc", DOCS)
 def test_docs_avoid_the_banned_vocabulary(doc):
     text = (REPO / doc).read_text(encoding="utf-8").lower()
     banned = ["delve", "leverage", "pivotal", "crucial", "seamless", "paradigm shift", "moreover", "furthermore",

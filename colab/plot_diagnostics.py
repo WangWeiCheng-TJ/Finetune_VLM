@@ -282,6 +282,7 @@ def heatmaps(cfg, records: list[dict], splits: dict, image_root: Path, device: s
     import torch
 
     from src.data.defect_dataset import load_image
+    from src.engine.unseen_eval import knn_to_normal_map
     from src.models.stitched_vlm import build_vision_tower
 
     tower, _, info = build_vision_tower(cfg, device, attn_implementation="eager")
@@ -310,7 +311,7 @@ def heatmaps(cfg, records: list[dict], splits: dict, image_root: Path, device: s
             banks[rec["category"]] = torch.cat([tokens(r)[1] for r in normals])
         px, patches, cls_attn = tokens(rec)
         g = int(round(patches.shape[0] ** 0.5))
-        knn = torch.cdist(patches, banks[rec["category"]]).min(dim=1).values           # [g*g]
+        knn = knn_to_normal_map(patches, banks[rec["category"]])                         # [g*g]
         maps = {"patch_norm": patches.norm(dim=-1), "cls_attention": cls_attn, "knn_to_normal": knn}
         maps = {k: v.reshape(g, g).cpu().numpy() for k, v in maps.items()}
         pos = patch_mask(image_root / rec["mask_relpath"], size, g)

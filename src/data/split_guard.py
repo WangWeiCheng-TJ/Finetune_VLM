@@ -3,6 +3,9 @@
 The split unit is a *group*: records sharing a canonical source image id or an identical image
 SHA256 are merged with union-find, so the same physical image (and all of its QA items) can never
 land in two splits. Groups are allocated per label so every label appears in train, val and test.
+
+``holdout_defect_split`` (Wave 6) first removes held-out defect types: every image of such a type goes to test
+only, the remaining (seen) images go through the same stratified group split.
 """
 from __future__ import annotations
 
@@ -82,6 +85,86 @@ def assert_no_leakage(splits: dict[str, list[dict]]) -> None:
                 prev = seen.setdefault(r[field], s)
                 if prev != s:
                     raise AssertionError(f"leakage: {field}={r[field]!r} is in both {prev} and {s}")
+
+
+def choose_holdout(space: dict[str, list[str]], holdout: dict) -> list[str]:
+    """Held-out ``category/defect`` labels, sorted. ``space``: category -> defect names (``good`` excluded).
+
+    ``one_per_category``: each category with >= ``min_defects_in_category`` defect types gives one type,
+    ``random.Random(f"{seed}:holdout:{category}").choice(sorted(types))`` (a per-category seed, so adding a category
+    never changes another's pick). ``explicit``: the listed labels. Every category must keep a seen defect type.
+    """
+    if holdout["mode"] == "one_per_category":
+        seed = holdout["seed"]
+        picks = [f"{cat}/{random.Random(f'{seed}:holdout:{cat}').choice(sorted(space[cat]))}"
+                 for cat in sorted(space) if len(space[cat]) >= holdout["min_defects_in_category"]]
+        if not picks:
+            raise ValueError(f"no category has >= {holdout['min_defects_in_category']} defect types to hold one out")
+    else:
+        picks = sorted(holdout["explicit"])
+        for lab in picks:
+            cat, _, defect = lab.partition("/")
+            if defect not in space.get(cat, []):
+                raise ValueError(f"split.holdout_defects.explicit: {lab!r} is not a defect label of the data")
+    for cat in sorted({lab.split("/")[0] for lab in picks}):
+        if not set(space[cat]) - {lab.split("/")[1] for lab in picks if lab.split("/")[0] == cat}:
+            raise ValueError(f"category {cat} would keep no seen defect type")
+    return sorted(picks)
+
+
+def holdout_defect_split(records: list[dict], ratios: dict, seed: int,
+                         holdout: dict) -> tuple[dict[str, list[dict]], dict]:
+    """Held-out defect types only in test; the seen images get the stratified ``group_split``.
+
+    Returns the splits and the accounting record for ``run_manifest.json``: the held-out list, the logical labels
+    and, per count, ``{expected, actual}``. Raises if a merged group (same source image id or same image hash)
+    spans a seen and a held-out record, if a held-out image reaches train or val, or if any count disagrees.
+    """
+    space: dict[str, set[str]] = defaultdict(set)
+    for r in records:
+        if r["defect"] != "good":
+            space[r["category"]].add(r["defect"])
+    held = set(choose_holdout({c: sorted(v) for c, v in space.items()}, holdout))
+    gid = merge_groups(records)
+    side: dict[str, bool] = {}
+    for r in records:
+        if side.setdefault(gid[r["sample_id"]], r["label"] in held) != (r["label"] in held):
+            raise ValueError(f"merged group {gid[r['sample_id']]} spans seen and held-out records")
+    seen = [r for r in records if r["label"] not in held]
+    unseen = [r for r in records if r["label"] in held]
+    splits = group_split(seen, ratios, seed)
+    for r in unseen:
+        r["merged_group"] = gid[r["sample_id"]]
+    splits["test"] = sorted(splits["test"] + unseen, key=lambda r: r["sample_id"])
+    leaked = [r["sample_id"] for s in ("train", "val") for r in splits[s] if r["label"] in held]
+    if leaked:  # second, independent check after the split (the first one is the seen/unseen partition above)
+        raise AssertionError(f"held-out defect images in train/val: {leaked[:5]}")
+    assert_no_leakage(splits)
+
+    def n_unseen(split):
+        return sum(r["label"] in held for r in splits[split])
+
+    test_seen = len(splits["test"]) - n_unseen("test")
+    counts = {
+        "records": {"expected": len(records), "actual": sum(len(splits[s]) for s in SPLITS)},
+        "seen_records": {"expected": len(seen), "actual": len(splits["train"]) + len(splits["val"]) + test_seen},
+        "train_unseen": {"expected": 0, "actual": n_unseen("train")},
+        "val_unseen": {"expected": 0, "actual": n_unseen("val")},
+        "test_unseen": {"expected": len(unseen), "actual": n_unseen("test")},
+        "test_seen": {"expected": len(seen) - len(splits["train"]) - len(splits["val"]), "actual": test_seen},
+    }
+    bad = {k: c for k, c in counts.items() if c["expected"] != c["actual"]}
+    if bad:
+        raise AssertionError(f"held-out split accounting mismatch: {bad}")
+    labels = {r["label"] for r in records}
+    logical = sorted(holdout["logical_labels"])
+    info = {"mode": holdout["mode"], "seed": holdout["seed"],
+            "min_defects_in_category": holdout["min_defects_in_category"], "held_out_defects": sorted(held),
+            "logical_labels": logical, "logical_held_out": sorted(held & set(logical)),
+            "logical_labels_absent_from_data": [lab for lab in logical if lab not in labels],
+            "unseen_per_label": {lab: sum(r["label"] == lab for r in unseen) for lab in sorted(held)},
+            "counts": counts}
+    return splits, info
 
 
 def k_shot(train: list[dict], k: int, seed: int) -> list[dict]:

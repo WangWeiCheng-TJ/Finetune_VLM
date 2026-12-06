@@ -30,11 +30,15 @@ RESAMPLE = {"bicubic": Image.BICUBIC, "bilinear": Image.BILINEAR}
 IMAGE_CACHE_SIZE = 2048  # decoded images kept in RAM (DS-MVTec has 1669 query images; ~0.8 MB each at 518 px)
 
 
-def label_space(records: list[dict]) -> dict[str, list[str]]:
-    """category -> sorted defect names (folder names; metadata, not a statistic of any split)."""
+def label_space(records: list[dict], exclude=()) -> dict[str, list[str]]:
+    """category -> sorted defect names (folder names; metadata, not a statistic of any split).
+
+    ``exclude``: ``category/defect`` labels left out, i.e. the held-out types of a Wave 6 run, so their names never
+    appear among the classify options."""
     space: dict[str, set[str]] = {}
     for r in records:
-        space.setdefault(r["category"], set()).add(r["defect"])
+        if r["label"] not in exclude:
+            space.setdefault(r["category"], set()).add(r["defect"])
     return {c: sorted(v) for c, v in space.items()}
 
 
@@ -55,12 +59,14 @@ def classify_options(record_id: str, category: str, space: dict[str, list[str]],
 
 
 def build_task_samples(records: list[dict], tasks: list[str], mcq_types: list[str], prompt: Cfg,
-                       space: dict[str, list[str]], seed: int) -> list[dict]:
+                       space: dict[str, list[str]], seed: int, unseen_labels=frozenset()) -> list[dict]:
     """Expand image records into caption / classify / mcq samples (deterministic order).
 
     caption : answer = the record's caption.
     classify: options = every defect label of the record's category (incl. ``good``), shuffled per image
               with a seed derived from ``seed`` and the sample id, so a letter never encodes a label.
+              With ``unseen_labels`` (Wave 6 held-out types, absent from ``space``) such an image keeps the seen
+              options of its category and gets ``answer=None``: any option but ``good`` is the correct behaviour.
     mcq     : MMAD's own questions, filtered to ``mcq_types``, in MMAD's option order.
     Every sample keeps ``record_id`` / ``image_relpath`` so all tasks of one image move together.
     """
@@ -74,7 +80,12 @@ def build_task_samples(records: list[dict], tasks: list[str], mcq_types: list[st
                             "options": None})
         if "classify" in tasks:
             options = classify_options(r["sample_id"], r["category"], space, seed)
-            answer = LETTERS[list(options.values()).index(r["defect"])]
+            if r["label"] in unseen_labels:
+                if r["defect"] in options.values():
+                    raise ValueError(f"held-out label {r['label']} is among the classify options")
+                answer = None
+            else:
+                answer = LETTERS[list(options.values()).index(r["defect"])]
             samples.append({**base, "sample_id": f"{r['sample_id']}::classify", "task": "classify",
                             "mcq_type": None, "options": options, "answer": answer,
                             "question": prompt.classify_question.format(

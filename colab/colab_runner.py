@@ -19,7 +19,8 @@ a whole run). The exit code is 1 if any run was skipped.
 ``--toy`` is the preflight: it writes the synthetic MMAD fixture into the session folder, serves it
 as the local mirror and appends ``configs/overlays/toy_tiny.yaml`` (tiny random models, CPU-sized),
 so the bundle, the subprocess wiring and the manifests are checked in about a minute before any
-model or dataset download.
+model or dataset download. A Wave 6 config (``split.holdout_defects``) also gets
+``configs/overlays/toy_unseen.yaml``: the fixture has only 2 defect types per category.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ from pathlib import Path
 
 LOG_TAIL_CHARS = 3000
 TOY_OVERLAY = "configs/overlays/toy_tiny.yaml"
+TOY_UNSEEN_OVERLAY = "configs/overlays/toy_unseen.yaml"
 
 
 def _now_iso() -> str:
@@ -61,6 +63,18 @@ def sha256_file(path: Path) -> str:
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def overlays_for(code_dir: Path, cfg_rel: str, overlays: list[str], toy: bool) -> list[str]:
+    """Overlays of one config: the session overlays, plus ``toy_unseen.yaml`` for a held-out-defect config in
+    ``--toy`` mode (other configs have no ``split.holdout_defects`` field for it to set)."""
+    import yaml
+
+    if not toy:
+        return list(overlays)
+    raw = yaml.safe_load((code_dir / cfg_rel).read_text(encoding="utf-8"))
+    held_out = isinstance(raw, dict) and (raw.get("split") or {}).get("holdout_defects")
+    return list(overlays) + ([TOY_UNSEEN_OVERLAY] if held_out else [])
 
 
 def verify_bundle(code_dir: Path) -> dict:
@@ -177,8 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     for cfg_rel in args.configs:
         entry = {"config": cfg_rel, "run_name": None, "status": None, "returncode": None, "reason": None,
                  "seconds": None, "resumed": False}
+        cfg_overlays = overlays_for(code_dir, cfg_rel, overlays, args.toy)
         try:
-            cfg, _ = load_config_with_overlays(code_dir / cfg_rel, [code_dir / o for o in overlays])
+            cfg, _ = load_config_with_overlays(code_dir / cfg_rel, [code_dir / o for o in cfg_overlays])
         except (ConfigError, FileNotFoundError) as exc:  # invalid config: the whole run is skipped, reason kept
             entry.update(status="skipped", reason=f"config error: {exc}")
             runs.append(entry)
@@ -206,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd = [sys.executable, "-m", "src.engine.pipeline", "--config", str(code_dir / cfg_rel),
                "--data-dir", data_dir, "--out-dir", str(run_dir),
                "--device", args.device, "--bundle-manifest", str(code_dir / "bundle_manifest.json")]
-        for o in overlays:
+        for o in cfg_overlays:
             cmd += ["--overlay", str(code_dir / o)]
         if args.hf_cache_dir:
             cmd += ["--hf-cache-dir", args.hf_cache_dir]

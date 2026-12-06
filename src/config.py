@@ -16,8 +16,13 @@ A stitch config may also add ``align`` (two-stage training, ``src/engine/stage1_
 the projector against frozen caption embeddings and the category/defect labels without running the LLM
 decoder; Stage 2 is the usual ``train`` section plus the optional anti-collapse terms of ``align.stage2``.
 
-``llm.lora`` is the one optional *field* (a whole sub-section, ``src/models/lora.py``): absent means the LLM
+``llm.lora`` is an optional *field* (a whole sub-section, ``src/models/lora.py``): absent means the LLM
 stays fully frozen, present means every sub-field is required. With ``align``, LoRA only trains in Stage 2.
+
+``split.holdout_defects`` is the other optional field (Wave 6, ``docs/wave6_unseen_protocol.md``): absent or null
+keeps the plain group split; a block removes one defect type per category from train/val
+(``split_guard.holdout_defect_split``) and then requires the ``unseen_eval`` section, which configures the four
+detectors of ``src/engine/unseen_eval.py``.
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -83,11 +89,19 @@ DATA = {
     "tasks": F("list", item="str", choices=TASKS, min_len=1),
     "mcq_types": F("list", item="str", choices=MCQ_TYPES),
 }
+HOLDOUT = {  # Wave 6: defect types seen only in test
+    "mode": F("str", choices=("one_per_category", "explicit")),
+    "seed": F("int", nullable=True),                     # one_per_category only
+    "min_defects_in_category": F("int", nullable=True),  # one_per_category only (the protocol uses 3)
+    "explicit": F("list", item="str", nullable=True, min_len=1),  # explicit only: "category/defect" labels
+    "logical_labels": F("list", item="str"),             # logical anomalies (structural = every other defect)
+}
 SPLIT = {
     "group_key": F("str", choices=("source_image",)),
     "ratios": F("section", schema={"train": F("float"), "val": F("float"), "test": F("float")}),
     "seed": F("int"),
     "k_shot": F("int", nullable=True),
+    "holdout_defects": F("section", nullable=True, optional=True, schema=HOLDOUT),
 }
 VISION = {
     "family": F("str", choices=("dinov2",)),
@@ -235,6 +249,17 @@ PROBE = {
     "logistic_max_iter": F("int"),
     "feature_batch_size": F("int"),
 }
+GRID_DIRECTIONS = ("top", "bottom", "left", "right", "center")
+UNSEEN_EVAL = {  # Wave 6 detectors, statistics and explanation checks (src/engine/unseen_eval.py)
+    "fpr_budget": F("float"),                # val normal false-positive budget every threshold is locked at
+    "ci_level": F("float"),                  # Clopper-Pearson coverage
+    "mcnemar_alpha": F("float"),             # rule 1
+    "cascade_miss_ratio": F("float"),        # rule 3: D misses <= ratio x the better single detector
+    "cascade_max_fpr_increase": F("float"),  # rule 3: allowed test FPR increase of D
+    "explain_on": F("str", choices=("vlm", "knn", "cascade")),  # whose catches the caption checks look at
+    "grid_words": F("section", schema={d: F("list", item="str", min_len=1) for d in GRID_DIRECTIONS}),
+    "knn_batch_size": F("int"),
+}
 NATIVE_VLM = {
     "model_id": F("str"),
     "revision": F("str"),
@@ -264,7 +289,7 @@ SECTIONS = {
     "run": RUN, "data": DATA, "split": SPLIT, "vision": VISION, "projector": PROJECTOR, "llm": LLM,
     "prompt": PROMPT, "chat": CHAT, "train": TRAIN, "eval": EVAL, "diagnostics": DIAGNOSTICS,
     "probe": PROBE, "native_vlm": NATIVE_VLM, "tiny": TINY, "vision_semantic": VISION_SEMANTIC, "fusion": FUSION,
-    "align": ALIGN,
+    "align": ALIGN, "unseen_eval": UNSEEN_EVAL,
 }
 REQUIRED_BY_KIND = {
     "stitch": ("run", "data", "split", "vision", "projector", "llm", "prompt", "chat", "train", "eval",
@@ -273,7 +298,7 @@ REQUIRED_BY_KIND = {
     "native_vlm": ("run", "data", "split", "native_vlm", "prompt", "eval"),
 }
 # the dual-encoder pair (validated together) and the two-stage alignment block
-OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion", "align")}
+OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion", "align", "unseen_eval")}
 
 
 class Cfg:
@@ -385,6 +410,7 @@ def _cross_checks(c: dict) -> None:
         raise ConfigError(f"split.ratios must be positive and sum to 1, got {ratios}")
     if c["split"]["k_shot"] is not None and c["split"]["k_shot"] < 1:
         raise ConfigError("split.k_shot must be >= 1 or null")
+    _holdout_checks(c)
 
     if "vision" in c:
         v = c["vision"]
@@ -513,6 +539,60 @@ def _cross_checks(c: dict) -> None:
         t = c["diagnostics"]["thresholds"]
         if not 0 < t["norm_ratio_low"] < t["norm_ratio_high"]:
             raise ConfigError("diagnostics.thresholds needs 0 < norm_ratio_low < norm_ratio_high")
+
+
+_LABEL = re.compile(r"[^/\s]+/[^/\s]+")
+_WORD = re.compile(r"[a-z0-9]+")
+
+
+def _holdout_checks(c: dict) -> None:
+    """Wave 6: ``split.holdout_defects`` and ``unseen_eval`` come together, on a stitch run that evaluates test with
+    caption + classify and no sanity permutation (the kNN memory bank needs the true training normal images)."""
+    h = c["split"].get("holdout_defects")
+    if h is None:
+        if "unseen_eval" in c:
+            raise ConfigError("section unseen_eval needs split.holdout_defects")
+        return
+    if c["run"]["kind"] != "stitch" or "unseen_eval" not in c:
+        raise ConfigError("split.holdout_defects requires run.kind=stitch and requires the unseen_eval section")
+    if c["run"]["sanity"] != "none":
+        raise ConfigError("split.holdout_defects requires run.sanity=none (the kNN memory bank reads training normals)")
+    if c["eval"]["split"] != "test":
+        raise ConfigError("split.holdout_defects requires eval.split=test (held-out types only exist in test)")
+    if not {"caption", "classify"} <= set(c["data"]["tasks"]):
+        raise ConfigError("split.holdout_defects needs the caption and classify tasks in data.tasks")
+    if h["mode"] == "one_per_category":
+        if h["explicit"] is not None:
+            raise ConfigError("split.holdout_defects.explicit must be null for mode=one_per_category")
+        if h["seed"] is None or h["min_defects_in_category"] is None:
+            raise ConfigError("mode=one_per_category needs split.holdout_defects.seed and min_defects_in_category")
+        if h["min_defects_in_category"] < 2:
+            raise ConfigError("split.holdout_defects.min_defects_in_category must be >= 2 (a category keeps a seen "
+                              "defect type)")
+    else:
+        if h["explicit"] is None:
+            raise ConfigError("mode=explicit needs explicit: a list of category/defect labels")
+        if h["seed"] is not None or h["min_defects_in_category"] is not None:
+            raise ConfigError("mode=explicit needs split.holdout_defects.seed and min_defects_in_category null")
+    for lab in (h["explicit"] or []) + h["logical_labels"]:
+        if not _LABEL.fullmatch(lab) or lab.endswith("/good"):
+            raise ConfigError(f"split.holdout_defects: {lab!r} is not a category/defect label of a defect type")
+    u = c["unseen_eval"]
+    if not 0 <= u["fpr_budget"] < 1:
+        raise ConfigError("unseen_eval.fpr_budget must be in [0, 1)")
+    if not 0 < u["ci_level"] < 1 or not 0 < u["mcnemar_alpha"] < 1:
+        raise ConfigError("unseen_eval.ci_level and unseen_eval.mcnemar_alpha must be in (0, 1)")
+    if not 0 < u["cascade_miss_ratio"] <= 1:
+        raise ConfigError("unseen_eval.cascade_miss_ratio must be in (0, 1]")
+    if u["cascade_max_fpr_increase"] < 0 or u["knn_batch_size"] < 1:
+        raise ConfigError("unseen_eval.cascade_max_fpr_increase must be >= 0 and knn_batch_size >= 1")
+    owner: dict[str, str] = {}
+    for direction, wordlist in u["grid_words"].items():
+        for w in wordlist:
+            if not _WORD.fullmatch(w):
+                raise ConfigError(f"unseen_eval.grid_words.{direction}: {w!r} must be a single lower-case word")
+            if owner.setdefault(w, direction) != direction:
+                raise ConfigError(f"unseen_eval.grid_words: {w!r} is listed under more than one direction")
 
 
 def validate_config(raw: dict) -> Cfg:

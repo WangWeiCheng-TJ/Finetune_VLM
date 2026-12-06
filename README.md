@@ -6,6 +6,7 @@
 - 1頁規格(含最簡Baseline、反面證據、Kill Shot)：`docs/research_brief.md`
 - 架構、Tensor shape契約與判讀規則：`.staging/design_brief.md`
 - Wave 3全量10組結果、三個發現、Wave 4兩階段對齊與Wave 5 LLM-LoRA消融的設計動機：`docs/wave3_results_analysis.md`
+- Wave 6未見瑕疵類型的漏檢與解釋測試(事先鎖定的held-out清單、四種判定器、5條裁決準則)：`docs/wave6_unseen_protocol.md`
 
 ## 1. 本地跑測試
 
@@ -38,7 +39,7 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。接著跑`colab/compare_sessions.py`寫出`<session>/comparison/`。
 8. 整個session(含圖)壓成`runs/<session>.zip`存回Drive。
 
-`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑2組LLM-LoRA。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
+`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑2組LLM-LoRA；`RUN_WAVE6=True`另跑2組未見瑕疵漏檢測試(`WAVE6_SEEDS = [0, 1, 2]`時seed 1、2各開一個session，最後合併判讀準則5)。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
 
 ## 4. 拉回與報告
 
@@ -89,7 +90,9 @@ D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/
 | `configs/stitch_dual_siglip_dinov2_resampler_2stage.yaml` | Wave 4：SigLIP + DINOv2沿channel串接成`[B, 256, 1536]` → 64-token Resampler + 兩階段對齊 |
 | `configs/stitch_dinov2_resampler_lora.yaml` | Wave 5：Resampler + LLM-LoRA(`q_proj`/`v_proj`，r=8、alpha=16、LR 1e-4)，其餘與`stitch_dinov2_resampler.yaml`相同 |
 | `configs/stitch_dinov2_resampler_2stage_lora.yaml` | Wave 5：兩階段Resampler + LLM-LoRA，Stage 1只訓Resampler，Stage 2才一起訓LoRA |
-| `configs/overlays/*.yaml` | 計畫中的變體(`quick_subset`、`bf16`、`toy_tiny`)；run名稱帶overlay後綴，改動列進`deviations` |
+| `configs/unseen_dinov2_resampler_hires518_2stage.yaml` | Wave 6：518px兩階段Resampler(凍結LLM) + `split.holdout_defects`(每類抽1種瑕疵只放test) + `unseen_eval` |
+| `configs/unseen_dinov2_resampler_hires518_2stage_lora.yaml` | Wave 6：同上加LLM-LoRA，看LoRA的高信心會不會變成未見瑕疵上的漏檢 |
+| `configs/overlays/*.yaml` | 計畫中的變體(`quick_subset`、`bf16`、`toy_tiny`、Wave 6的`toy_unseen`與`seed1`/`seed2`)；run名稱帶overlay後綴，改動列進`deviations` |
 
 ## 規則
 
@@ -97,4 +100,5 @@ D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/
 - 只有`projector.*`可訓練；DINOv2與LLM的每個tensor在訓練前後做SHA256比對，任一位元改變就讓run失敗。
 - LLM-LoRA run(`llm.lora`，選用欄位，出現時5個子欄位都必填)：`src/models/lora.py`只包`target_modules`列出的`nn.Linear`，名字對不到任何層就報錯。`lora_B`初始為0，step 0與凍結LLM輸出完全相同；可訓練的只有`projector.*`與`lora_A`/`lora_B`，兩個參數組各用`train.lr`與`llm.lora.lr`。凍結稽核排除LoRA矩陣、保留所有base LLM權重；LoRA另存`lora.pt`並列入manifest artifact。搭配`align`時Stage 1的LoRA凍結且不進optimizer，結束時SHA256必須沒變。
 - 兩階段run(`align` section)：Stage 1只跑凍結視覺塔與Projector(LLM decoder被hook擋住，一旦呼叫就報錯)，用caption在凍結詞表上的平均embedding做InfoNCE、加一個只在Stage 1存在的86類分類頭；Stage 2從Stage 1的Projector接著跑原本的LM loss，另加`align.stage2`的防坍縮項。凍結稽核從Stage 1開始前比到Stage 2結束後，`verify_manifest`會檢查這個範圍與3個Stage 1 artifact。
+- 未見瑕疵run(`split.holdout_defects`，選用欄位，不加或null就是原本的切分)：抽中的瑕疵類型所有影像只進test，`holdout_defect_split`先確認沒有merged group跨到已見與未見兩邊，切完再對train/val各assert一次零外洩；`run_manifest.json`的`data.holdout`與`counts.holdout_*`記錄抽中清單與各split預期/實際張數。classify題的選項與Stage 1分類頭都只有已見標籤。四種判定器(A：VLM 1-p(good)、B：ridge probe margin、C：kNN-to-normal最大patch距離、D：A OR C)只在val正常圖上依`unseen_eval.fpr_budget`鎖門檻，test只讀；結果寫進`unseen_report.json`與`unseen_predictions.jsonl`，兩者都列入artifact，`verify_manifest`缺任一個就報錯。3個seed的準則5用`python -m src.engine.unseen_eval aggregate --reports ... --out rule5.json`合併。
 - 卡住的run整個跳過並在`colab_session.json`記原因；不在run內跳樣本，也不用try/except吞錯。實際處理樣本數與預期不符就assert失敗。

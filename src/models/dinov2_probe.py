@@ -91,10 +91,14 @@ def pick_lambda(sweep: dict[str, float], lambdas: list[float]) -> float:
 
 
 def run_probe(train: tuple[np.ndarray, list[str]], val: tuple[np.ndarray, list[str]],
-              test: tuple[np.ndarray, list[str]], probe: Cfg, seed: int) -> dict:
-    """Select lambda on val Macro-F1, then report test Macro-F1/Accuracy with train-only fitting."""
+              test: tuple[np.ndarray, list[str]], probe: Cfg, seed: int, allow_unseen_test: bool = False) -> dict:
+    """Select lambda on val Macro-F1, then report test Macro-F1/Accuracy with train-only fitting.
+
+    ``allow_unseen_test`` (Wave 6): test may hold labels absent from train (the held-out defect types). They can
+    never be predicted, count as errors in accuracy, and stay out of the Macro-F1 label list (which is the train
+    labels, as for the stitched model's classify task)."""
     labels = sorted(set(train[1]))
-    unseen = sorted((set(val[1]) | set(test[1])) - set(labels))
+    unseen = sorted((set(val[1]) | (set() if allow_unseen_test else set(test[1]))) - set(labels))
     if unseen:
         raise ValueError(f"labels {unseen} appear in val/test but not in train")
     index = {lab: i for i, lab in enumerate(labels)}

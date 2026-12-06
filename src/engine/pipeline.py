@@ -18,6 +18,8 @@ An LLM-LoRA run (``llm.lora``) adds ``lora.pt`` (only the ``lora_A`` / ``lora_B`
 must leave them bit-identical (they are frozen there), and the record counts the tensors training changed.
 Every run with a frozen-feature probe (stitch and linear_probe) writes ``probe_predictions.jsonl``: one row
 per eval image with the probe's predicted label, for ``colab/compare_sessions.py``.
+A Wave 6 run (``split.holdout_defects``) records the held-out split under ``data.holdout`` (counts asserted) and adds
+``unseen_report.json`` and ``unseen_predictions.jsonl`` from ``src/engine/unseen_eval.py``.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ from src.config import Cfg, config_sha256, load_config, load_config_with_overlay
 from src.data.defect_dataset import (DefectDataset, ImageRecordDataset, build_task_samples, collate_images,
                                      label_space)
 from src.data.download_mmad import Fetch, dataset_dir, hf_fetcher, prepare_dataset
-from src.data.split_guard import SPLITS, group_split, k_shot, permute_images
+from src.data.split_guard import SPLITS, group_split, holdout_defect_split, k_shot, permute_images
 from src.engine.batch_summarizer import summarize_batch, summary_markdown
 from src.engine.diagnostics import (collect_tokens, cosine_report, diagnose_sample_subset, image_swap_reports,
                                     norm_report, pooled_cosine_matrix, verdict)
@@ -45,6 +47,8 @@ from src.engine.evaluator import (NativeVLMScorer, StitchedScorer, caption_metri
                                   load_native_vlm)
 from src.engine.stage1_align import Stage2Aux, build_targets, train_stage1
 from src.engine.trainer import save_projector, train_projector
+from src.engine.unseen_eval import run_unseen_eval
+from src.engine.unseen_eval import summary as unseen_summary
 from src.models.dinov2_probe import extract_features, knn_captions, run_probe
 from src.models.freeze_guard import (assert_trainable_exact, changed_tensors, freeze_audit, frozen_digests,
                                      tensor_fingerprints)
@@ -92,14 +96,31 @@ def local_mirror_fetcher(mirror: str | Path) -> Fetch:
     return fetch
 
 
-def make_splits(cfg: Cfg, records: list[dict]) -> dict[str, list[dict]]:
-    """Group split -> optional k-shot on train -> optional image permutation on train (sanity run)."""
-    splits = group_split(records, cfg.split.ratios.to_dict(), cfg.split.seed)
+def holdout_config(cfg: Cfg) -> Cfg | None:
+    """The ``split.holdout_defects`` block, or None when the field is absent or null."""
+    return cfg.split.holdout_defects if "holdout_defects" in cfg.split else None
+
+
+def split_with_holdout(cfg: Cfg, records: list[dict]) -> tuple[dict[str, list[dict]], dict | None]:
+    """(Held-out) group split -> optional k-shot on train -> optional image permutation on train (sanity run).
+
+    Returns the splits and, for a Wave 6 config, the held-out accounting of ``holdout_defect_split`` (else None).
+    """
+    h = holdout_config(cfg)
+    if h is None:
+        splits, info = group_split(records, cfg.split.ratios.to_dict(), cfg.split.seed), None
+    else:
+        splits, info = holdout_defect_split(records, cfg.split.ratios.to_dict(), cfg.split.seed, h.to_dict())
     if cfg.split.k_shot is not None:
         splits["train"] = k_shot(splits["train"], cfg.split.k_shot, cfg.split.seed)
     if cfg.run.sanity == "permuted_captions":
         splits["train"] = permute_images(splits["train"], cfg.split.seed)
-    return splits
+    return splits, info
+
+
+def make_splits(cfg: Cfg, records: list[dict]) -> dict[str, list[dict]]:
+    """The splits of ``split_with_holdout`` without the accounting record."""
+    return split_with_holdout(cfg, records)[0]
 
 
 def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str, manifest: RunManifest,
@@ -108,7 +129,8 @@ def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str,
 
     ``semantic`` (dual-encoder runs): the SigLIP / CLIP tower, whose pooled features are appended.
     ``out_dir``: also write ``probe_predictions.jsonl`` (record ``sample_id``, true and predicted label per eval
-    image) and list it as an artifact."""
+    image) and list it as an artifact. The result keeps the features (``features``: split -> (x, records)) for the
+    Wave 6 detectors; callers drop it, like ``test_predictions``, before writing metrics."""
     eval_split = cfg.eval.split if "eval" in cfg else "test"
     semantic_view = cfg.vision_semantic if semantic is not None else None
     feats = {}
@@ -120,7 +142,8 @@ def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str,
         feats[split] = (x, samples)
     labels = {s: [r["label"] for r in feats[s][1]] for s in feats}
     probe = run_probe((feats["train"][0], labels["train"]), (feats["val"][0], labels["val"]),
-                      (feats[eval_split][0], labels[eval_split]), cfg.probe, cfg.run.seed)
+                      (feats[eval_split][0], labels[eval_split]), cfg.probe, cfg.run.seed,
+                      allow_unseen_test=holdout_config(cfg) is not None)
     retrieved = knn_captions(feats["train"][0], [r["caption"] for r in feats["train"][1]], feats[eval_split][0],
                              cfg.probe)
     refs = [r["caption"] for r in feats[eval_split][1]]
@@ -132,7 +155,11 @@ def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str,
                 for r, pred in zip(feats[eval_split][1], probe["test_predictions"], strict=True)]
         _write_jsonl(out_dir / "probe_predictions.jsonl", rows)
         manifest.add_artifact("probe_predictions", out_dir / "probe_predictions.jsonl", out_dir)
+    probe["features"] = feats
     return probe
+
+
+PROBE_NOT_IN_METRICS = ("test_predictions", "features")
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -191,17 +218,22 @@ def run_stage1(cfg: Cfg, model, tokenizer, splits, records, image_root: Path, ou
             "lora_unchanged": True if model.has_lora else None}
 
 
-def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest, log):
+def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest, log,
+               holdout: dict | None = None):
     """Train the projector, evaluate on ``eval.split``, run the three diagnostics, record everything.
 
     Order matters: all sequences are length-checked before training; diagnostics and the probe use the
     trained projector and the same frozen tower; every count goes through ``manifest.record_count``.
+    ``holdout`` (Wave 6): the record of ``holdout_defect_split``. The held-out labels are left out of the classify
+    options and of the Stage 1 class head, and the unseen-defect evaluation runs after the probe.
     """
     model, tokenizer, info = build_stitched_vlm(cfg, device)
     manifest.set("models", info)
-    space = label_space(records)
+    held = frozenset(holdout["held_out_defects"]) if holdout is not None else frozenset()
+    seen_records = [r for r in records if r["label"] not in held]  # label metadata of the seen types
+    space = label_space(records, exclude=held)
     samples = {s: build_task_samples(splits[s], list(cfg.data.tasks), list(cfg.data.mcq_types), cfg.prompt, space,
-                                     cfg.split.seed) for s in SPLITS}
+                                     cfg.split.seed, unseen_labels=held) for s in SPLITS}
     semantic_view = cfg.vision_semantic if "vision_semantic" in cfg else None  # dual-encoder: second image view
 
     def make_dataset(items, with_answer):
@@ -215,7 +247,7 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     train_ds, val_ds = make_dataset(samples["train"], True), make_dataset(samples["val"], True)
     stage1 = None
     if "align" in cfg:  # two-stage run: Stage 1 alignment first, its projector is where Stage 2 starts
-        stage1 = run_stage1(cfg, model, tokenizer, splits, records, image_root, out_dir, manifest, log)
+        stage1 = run_stage1(cfg, model, tokenizer, splits, seen_records, image_root, out_dir, manifest, log)
     meta = {"kind": cfg.projector.kind, "fusion": cfg.fusion.kind if "fusion" in cfg else None,
             "n_visual_tokens": model.n_visual, "two_stage": stage1 is not None, "config_sha256": config_sha256(cfg)}
     lora_cfg = cfg.llm.lora if "lora" in cfg.llm else None
@@ -271,7 +303,8 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     manifest.add_artifact("predictions", out_dir / "predictions.jsonl", out_dir)
 
     d = cfg.diagnostics
-    diag = diagnose_sample_subset(eval_samples, d.n_images, d.swap_seed)
+    # a held-out image's classify sample has no reference answer, so it has no NLL to swap (Wave 6 only)
+    diag = diagnose_sample_subset([s for s in eval_samples if s["answer"] is not None], d.n_images, d.swap_seed)
     first_per_image = list({s["image_relpath"]: s for s in reversed(diag)}.values())  # one prompt per image
     raw, proj, tok_samples, text_norms = collect_tokens(model, scorer.loader(first_per_image, False, "right",
                                                                              cfg.eval.batch_size))
@@ -299,7 +332,18 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     manifest.add_artifact("diagnostics_arrays", out_dir / "diagnostics_arrays.npz", out_dir)
     metrics_rec = {"eval": metrics, "train": {k: result[k] for k in ("history", "optimizer_steps", "overflow_skips",
                                                                      "best_val_nll")},
-                   "probe": {k: v for k, v in probe.items() if k != "test_predictions"}}
+                   "probe": {k: v for k, v in probe.items() if k not in PROBE_NOT_IN_METRICS}}
+    if holdout is not None:  # Wave 6: four detectors locked on val normals, explanation checks, reading rules
+        unseen, rows = run_unseen_eval(cfg, model, scorer, samples, preds, probe, splits, holdout, image_root, device)
+        for split in ("val", "test"):
+            manifest.record_count(f"unseen_eval_{split}_images", len(splits[split]),
+                                  sum(r["split"] == split for r in rows))
+        (out_dir / "unseen_report.json").write_text(json.dumps(unseen, indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_jsonl(out_dir / "unseen_predictions.jsonl", rows)
+        manifest.add_artifact("unseen_report", out_dir / "unseen_report.json", out_dir)
+        manifest.add_artifact("unseen_predictions", out_dir / "unseen_predictions.jsonl", out_dir)
+        metrics_rec["unseen"] = unseen_summary(unseen)
+        log(f"unseen-defect escape test, unseen miss rates: {json.dumps(metrics_rec['unseen']['miss_unseen'])}")
     if stage1 is not None:
         metrics_rec["stage1"] = {k: v for k, v in stage1["record"].items() if k != "freeze_audit"}
     manifest.set("metrics", metrics_rec)
@@ -315,7 +359,7 @@ def run_linear_probe(cfg: Cfg, splits, image_root: Path, out_dir: Path, device: 
     tower, n_visual, info = build_vision_tower(cfg, device)
     manifest.set("models", {"vision": info, "n_visual_tokens": n_visual})
     probe = probe_features(tower, cfg, splits, image_root, device, manifest, out_dir=out_dir)
-    manifest.set("metrics", {"probe": {k: v for k, v in probe.items() if k != "test_predictions"}})
+    manifest.set("metrics", {"probe": {k: v for k, v in probe.items() if k not in PROBE_NOT_IN_METRICS}})
     manifest.set("diagnostics", {"probe_macro_f1": probe["test_macro_f1"]})
 
 
@@ -365,14 +409,19 @@ def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch:
         set_seed(cfg.run.seed)
         records, data_manifest = prepare_dataset(cfg, data_dir, fetch)
         manifest.record_count("records", data_manifest["n_records"], len(records))
-        splits = make_splits(cfg, records)
+        splits, holdout = split_with_holdout(cfg, records)
         image_root = dataset_dir(cfg, data_dir)
-        manifest.set("data", {"dataset_dir": str(image_root), "data_manifest": data_manifest,
-                              "split_sizes": {s: len(splits[s]) for s in SPLITS},
-                              "split_labels": {s: sorted({r["label"] for r in splits[s]}) for s in SPLITS}})
+        data_rec = {"dataset_dir": str(image_root), "data_manifest": data_manifest,
+                    "split_sizes": {s: len(splits[s]) for s in SPLITS},
+                    "split_labels": {s: sorted({r["label"] for r in splits[s]}) for s in SPLITS}}
+        if holdout is not None:  # Wave 6: held-out list and per-split expected / actual counts
+            data_rec["holdout"] = holdout
+            for name, c in holdout["counts"].items():
+                manifest.record_count(f"holdout_{name}", c["expected"], c["actual"])
+        manifest.set("data", data_rec)
         log(f"[{cfg.run.name}] records={len(records)} split sizes={ {s: len(splits[s]) for s in SPLITS} }")
         if cfg.run.kind == "stitch":
-            run_stitch(cfg, splits, records, image_root, out_dir, device, manifest, log)
+            run_stitch(cfg, splits, records, image_root, out_dir, device, manifest, log, holdout)
         elif cfg.run.kind == "linear_probe":
             run_linear_probe(cfg, splits, image_root, out_dir, device, manifest)
         else:

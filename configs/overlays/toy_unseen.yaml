@@ -1,0 +1,9 @@
+# 只給帶split.holdout_defects的Wave 6 config用，疊在toy_tiny.yaml之後(colab_runner.py --toy自動判斷)。
+# toy fixture每個類別只有scratch、hole兩種瑕疵，達不到min_defects_in_category=3；這裡放寬成2，seed=0抽出widget/hole與gadget/hole。
+# 把widget/hole標成logical，讓toy run的logical/structural兩個子集都有影像；數字不具實驗意義。
+split:
+  holdout_defects:
+    min_defects_in_category: 2
+    logical_labels: [widget/hole]
+unseen_eval:
+  knn_batch_size: 8

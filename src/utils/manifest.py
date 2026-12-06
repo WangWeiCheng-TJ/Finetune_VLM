@@ -2,7 +2,8 @@
 
 A manifest records what a run actually used and processed: the full config, model ids and
 revisions, git commit, artifact SHA256s (incl. ``lora.pt`` of an LLM-LoRA run), the freeze audit of the
-frozen backbones, expected vs. actual sample counts and every deviation from the original config.
+frozen backbones, expected vs. actual sample counts and every deviation from the original config. A Wave 6
+run (``split.holdout_defects``) must also carry its held-out split record and the two unseen-defect artifacts.
 Count mismatches raise immediately instead of being written down as a warning.
 """
 from __future__ import annotations
@@ -156,4 +157,12 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
                 problems.append("LLM-LoRA run without a freeze_audit.lora record")
             elif "align" in manifest["config"] and rec.get("stage1_unchanged") is not True:
                 problems.append("two-stage LLM-LoRA run without proof that Stage 1 left LoRA unchanged")
+    if manifest["config"].get("split", {}).get("holdout_defects"):  # Wave 6 unseen-defect run
+        missing_art = [a for a in ("unseen_report", "unseen_predictions") if a not in manifest["artifacts"]]
+        if missing_art:
+            problems.append(f"held-out defect run without the artifacts {missing_art}")
+        counts = (manifest["data"].get("holdout") or {}).get("counts", {})
+        leaked = [k for k in ("train_unseen", "val_unseen") if counts.get(k, {}).get("actual") != 0]
+        if not counts or leaked:
+            problems.append(f"held-out defect images not proven absent from train/val: {leaked or 'no record'}")
     return problems
