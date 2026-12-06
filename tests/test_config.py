@@ -29,9 +29,11 @@ def test_expected_config_set_exists():
             "stitch_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_hires518_2stage.yaml",
             "stitch_dual_siglip_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_lora.yaml",
             "stitch_dinov2_resampler_2stage_lora.yaml", "unseen_dinov2_resampler_hires518_2stage.yaml",
-            "unseen_dinov2_resampler_hires518_2stage_lora.yaml"} <= set(ALL_CONFIGS)
-    assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml", "toy_unseen.yaml", "seed1.yaml",
-            "seed2.yaml"} <= set(OVERLAYS)
+            "unseen_dinov2_resampler_hires518_2stage_lora.yaml",
+            "unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml",
+            "fewshot3_dinov2_resampler_hires518_2stage_lora.yaml"} <= set(ALL_CONFIGS)
+    assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml", "toy_unseen.yaml", "toy_unseen_explicit.yaml",
+            "seed1.yaml", "seed2.yaml"} <= set(OVERLAYS)
 
 
 def test_ablation_and_sanity_differ_from_main_only_where_intended():
@@ -162,11 +164,14 @@ def test_optional_llm_lora_is_absent_from_every_pre_wave5_config():
             assert ("lora" in raw["llm"]) == name.endswith("_lora.yaml"), name
 
 
-HOLDOUT_CONFIGS = [n for n in ALL_CONFIGS if n.startswith("unseen_")]
+# Wave 6 (2) and Wave 6.5 (explicit logical-unseen, 3-shot onboarding): the only configs with a held-out split
+HOLDOUT_CONFIGS = ["fewshot3_dinov2_resampler_hires518_2stage_lora.yaml", "unseen_dinov2_resampler_hires518_2stage.yaml",
+                   "unseen_dinov2_resampler_hires518_2stage_lora.yaml",
+                   "unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml"]
 
 
 def test_holdout_defects_only_in_the_wave6_configs():
-    assert len(HOLDOUT_CONFIGS) == 2
+    assert set(HOLDOUT_CONFIGS) <= set(ALL_CONFIGS) and len(ALL_CONFIGS) == 20
     for name in ALL_CONFIGS:  # the 16 earlier configs have no such field, so their config hashes are unchanged
         raw = raw_config(name)
         assert ("holdout_defects" in raw["split"]) == (name in HOLDOUT_CONFIGS), name
@@ -174,13 +179,24 @@ def test_holdout_defects_only_in_the_wave6_configs():
 
 
 @pytest.mark.parametrize("name", HOLDOUT_CONFIGS)
-def test_wave6_configs_take_the_toy_unseen_overlay(name):
-    cfg, records = load_config_with_overlays(CONFIGS / name, [TOY_OVERLAY, CONFIGS / "overlays" / "toy_unseen.yaml"])
+def test_wave6_configs_take_their_toy_unseen_overlay(name):
+    from colab.colab_runner import overlays_for
+
+    toy = TOY_OVERLAY.relative_to(REPO).as_posix()
+    overlays = overlays_for(REPO, f"configs/{name}", [toy], toy=True)
+    cfg, records = load_config_with_overlays(CONFIGS / name, [REPO / o for o in overlays])
     h = cfg.split.holdout_defects
-    assert cfg.run.backend == "tiny_random" and cfg.run.name == f"{name[:-5]}__toy_tiny__toy_unseen"
-    assert h.mode == "one_per_category" and h.min_defects_in_category == 2 and h.logical_labels == ["widget/hole"]
-    assert records[1]["applied"]["split"] == {"holdout_defects": {"min_defects_in_category": 2,
-                                                                  "logical_labels": ["widget/hole"]}}
+    tag = overlays[-1].rsplit("/", 1)[1][:-5]
+    assert cfg.run.backend == "tiny_random" and cfg.run.name == f"{name[:-5]}__toy_tiny__{tag}"
+    assert h.logical_labels == ["widget/hole"]
+    if h.mode == "explicit":  # the fixture has no cable / capsule / pill / transistor labels
+        assert tag == "toy_unseen_explicit" and h.explicit == ["widget/hole"] and h.min_defects_in_category is None
+        with pytest.raises(ConfigError, match="min_defects_in_category null"):
+            load_config_with_overlays(CONFIGS / name, [TOY_OVERLAY, CONFIGS / "overlays" / "toy_unseen.yaml"])
+    else:
+        assert tag == "toy_unseen" and h.mode == "one_per_category" and h.min_defects_in_category == 2
+        assert records[1]["applied"]["split"] == {"holdout_defects": {"min_defects_in_category": 2,
+                                                                      "logical_labels": ["widget/hole"]}}
 
 
 def test_toy_unseen_overlay_cannot_apply_to_a_config_without_holdout():
@@ -200,10 +216,12 @@ def test_seed_overlays_only_change_run_seed():
 
 
 def test_colab_runner_adds_toy_unseen_only_to_holdout_configs():
-    from colab.colab_runner import TOY_UNSEEN_OVERLAY, overlays_for
+    from colab.colab_runner import TOY_UNSEEN_EXPLICIT_OVERLAY, TOY_UNSEEN_OVERLAY, overlays_for
 
     base = ["configs/overlays/toy_tiny.yaml"]
     assert overlays_for(REPO, f"configs/{HOLDOUT_CONFIGS[0]}", base, toy=True) == base + [TOY_UNSEEN_OVERLAY]
+    logical = "configs/unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml"
+    assert overlays_for(REPO, logical, base, toy=True) == base + [TOY_UNSEEN_EXPLICIT_OVERLAY]
     assert overlays_for(REPO, f"configs/{MAIN_NAME}", base, toy=True) == base
     assert overlays_for(REPO, f"configs/{HOLDOUT_CONFIGS[0]}", base, toy=False) == base
 

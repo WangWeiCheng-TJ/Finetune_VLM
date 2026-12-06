@@ -1,5 +1,6 @@
 """Wave 6: held-out defect split, classify options, the four detectors, the statistics, the GT-mask grid check,
-the reading rules and one end-to-end toy run of ``configs/unseen_dinov2_resampler_hires518_2stage.yaml``."""
+the reading rules and one end-to-end toy run of ``configs/unseen_dinov2_resampler_hires518_2stage.yaml``; Wave 6.5:
+E = A OR B, temperature calibration, the explicit logical-unseen and the 3-shot configs (three more toy runs)."""
 from __future__ import annotations
 
 import copy
@@ -525,3 +526,418 @@ def test_aggregate_cli_combines_seed_reports(wave6_run, tmp_path):
     assert ue.main(["aggregate", "--reports", *paths, "--out", str(tmp_path / "rule5.json")]) == 0
     res = json.loads((tmp_path / "rule5.json").read_text(encoding="utf-8"))
     assert res["n_seeds"] == 3 and res["holds"] is False  # identical seeds: range 0 is never above the gap
+
+
+# ================================================================ Wave 6.5
+# E = A OR B with the D vs E McNemar test, val-only temperature calibration (A_cal), the explicit logical-unseen
+# config and the 3-shot onboarding split, each with an end-to-end tiny-random run.
+
+WAVE6_5_LOGICAL = "unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml"
+WAVE6_5_FEWSHOT = "fewshot3_dinov2_resampler_hires518_2stage_lora.yaml"
+TOY_UNSEEN_EXPLICIT = CONFIGS / "overlays" / "toy_unseen_explicit.yaml"
+DS_MVTEC_LOGICAL = ["cable/cable_swap", "cable/missing_cable", "cable/missing_wire", "capsule/faulty_imprint",
+                    "pill/faulty_imprint", "transistor/misplaced"]
+
+
+def cal_cfg(**over) -> Cfg:
+    return ucfg(calibration={"t_min": 0.05, "t_max": 20.0, "ece_bins": 10, "confident_p": 0.9, **over})
+
+
+def test_e_cascade_flags_and_mcnemar_d_vs_e():
+    rows = _rows()
+    det = ue.evaluate_detectors(rows, ucfg())
+    for r in rows:
+        assert r["flags"]["E_vlm_or_probe"] == (r["flags"]["A_vlm"] or r["flags"]["B_probe"])
+    m = {k: det["detectors"][k]["miss"] for k in ue.DETECTORS}
+    assert m["E_vlm_or_probe"]["unseen"]["count"] == 5  # B scores 0.1 on every unseen image: E = A there
+    assert m["E_vlm_or_probe"]["seen"]["count"] == 0 and m["D_cascade"]["seen"]["count"] == 1
+    assert det["detectors"]["E_vlm_or_probe"]["auroc"] is None
+    assert det["detectors"]["E_vlm_or_probe"]["test_fpr"]["count"] == 1  # the A false positive
+    unseen, seen = det["mcnemar_D_vs_E"]["unseen"], det["mcnemar_D_vs_E"]["seen"]
+    assert (unseen["n"], unseen["only_D_catches"], unseen["only_E_catches"]) == (6, 4, 0)
+    assert unseen["p_value"] == pytest.approx(ue.mcnemar_exact(4, 0)) == pytest.approx(0.125)
+    assert (seen["n"], seen["only_D_catches"], seen["only_E_catches"]) == (4, 0, 1) and seen["p_value"] == 1.0
+    assert det["mcnemar_A_vs_C_unseen"]["only_A_catches"] == 1  # the Wave 6 numbers are unchanged
+    v = ue.verdicts(det, {"n_images": 1, "morphology": {"vlm": {"recall": 0.1}, "knn_captions": {"recall": 0.2}}},
+                    ucfg())
+    assert [x["rule"] for x in v] == [1, 2, 3, 4, 5]  # E is reported, not added to the pre-registered rules
+
+
+def test_expected_calibration_error_known_answers():
+    # bins (0.9, 1.0]: acc 0.5, conf 0.95; (0.5, 0.6]: acc 1, conf 0.55 -> 0.5 * 0.45 + 0.5 * 0.45
+    assert ue.expected_calibration_error([0.95, 0.95, 0.55, 0.55], [1, 0, 1, 1], 10) == pytest.approx(0.45)
+    assert ue.expected_calibration_error([0.9, 0.85], [1, 1], 10) == pytest.approx(0.125)  # 0.9 falls in (0.8, 0.9]
+    assert ue.expected_calibration_error([0.7] * 10, [1] * 7 + [0] * 3, 10) == pytest.approx(0.0)
+    with pytest.raises(ValueError):
+        ue.expected_calibration_error([], [], 10)
+
+
+def test_option_matrix_pads_and_checks_answers():
+    lp, idx = ue.option_matrix([{"B": -0.1, "A": -2.0}, {"C": -1.0, "A": -0.5, "B": -3.0}], ["B", "C"])
+    assert lp.shape == (2, 3) and np.isneginf(lp[0, 2]) and lp[0].tolist()[:2] == [-2.0, -0.1]
+    assert idx.tolist() == [1, 2]
+    with pytest.raises(ValueError):
+        ue.option_matrix([{"A": -1.0}], ["B"])
+    with pytest.raises(FloatingPointError):
+        ue.option_matrix([{"A": float("nan"), "B": -1.0}], ["A"])
+
+
+def _synthetic(n, sharpen, seed, k=4):
+    """Items whose answers are drawn from softmax(z) while the model reports log_softmax(sharpen * z): sharpen > 1
+    is an over-confident model, whose best temperature is T = sharpen."""
+    rng = np.random.default_rng(seed)
+    letters = "ABCD"[:k]
+    items = []
+    for _ in range(n):
+        z = rng.normal(0, 1.5, k)
+        p = np.exp(z - z.max())
+        p /= p.sum()
+        ans = letters[rng.choice(k, p=p)]
+        s = sharpen * z
+        lp = s - s.max() - np.log(np.exp(s - s.max()).sum())
+        items.append({"letter_logprobs": dict(zip(letters, lp.tolist())), "answer": ans, "good_letter": "A",
+                      "is_anomalous": ans != "A", "unseen": False})
+    return items
+
+
+def test_calibrate_temperature_recovers_the_sharpening_and_lowers_ece():
+    val, test = _synthetic(3000, 3.0, 0), _synthetic(3000, 3.0, 1)
+    t = ue.calibrate_temperature([it["letter_logprobs"] for it in val], [it["answer"] for it in val], 0.05, 20.0)
+    assert 2.6 < t < 3.4
+    grid = np.linspace(0.5, 6.0, 111)  # the bounded search agrees with a plain grid search on the val NLL
+    lp, idx = ue.option_matrix([it["letter_logprobs"] for it in val], [it["answer"] for it in val])
+    assert ue.mean_nll(lp, idx, t) <= min(ue.mean_nll(lp, idx, g) for g in grid) + 1e-9
+    c = cal_cfg()
+    before, after = ue.calibration_metrics(test, 1.0, c.calibration), ue.calibration_metrics(test, t, c.calibration)
+    assert after["ece"] < 0.5 * before["ece"] and after["nll"] < before["nll"]
+    assert after["accuracy"] == before["accuracy"]  # T never moves the argmax
+    assert after["confident"]["n"] < before["confident"]["n"]
+    under = _synthetic(3000, 0.4, 2)  # an under-confident model gets T < 1
+    assert ue.calibrate_temperature([it["letter_logprobs"] for it in under], [it["answer"] for it in under],
+                                    0.05, 20.0) < 0.6
+
+
+def test_calibrate_temperature_stays_in_its_range():
+    perfect = [{"A": 0.0, "B": -1.0}] * 50  # always right: the NLL keeps falling as T -> 0, so T stops at t_min
+    t = ue.calibrate_temperature(perfect, ["A"] * 50, 0.05, 20.0)
+    assert t == pytest.approx(0.05, rel=1e-3)
+
+
+def test_calibration_report_never_reads_test():
+    val, test = _synthetic(800, 2.5, 3), _synthetic(400, 2.5, 4)
+    rep = ue.calibration_report(val, test, cal_cfg())
+    assert rep["status"] == "fitted_on_val" and rep["n_val_fit"] == 800
+    tampered = copy.deepcopy(test)
+    for it in tampered:  # wildly different test log-probs and labels
+        it["letter_logprobs"] = {k: 50.0 * v for k, v in it["letter_logprobs"].items()}
+        it["answer"] = "B"
+        it["is_anomalous"] = not it["is_anomalous"]
+    again = ue.calibration_report(val, tampered, cal_cfg())
+    assert again["temperature"] == rep["temperature"]
+    assert again["anomaly"]["after"]["threshold"] == rep["anomaly"]["after"]["threshold"]  # val normals only
+    assert again["val"] == rep["val"]
+    assert set(rep["test"]) == {"before", "after"} and rep["val"]["after"]["nll"] <= rep["val"]["before"]["nll"]
+    assert rep["anomaly"]["after"]["val_fpr"]["rate"] <= 0.1 + 1e-12
+    none = ue.calibration_report(None, test, cal_cfg())
+    assert none["status"] == "no_val_logprobs" and none["temperature"] is None and "val" not in none
+    assert set(none["test"]) == {"before"} and set(none["anomaly"]["before"]) == {"auroc"}
+
+
+def test_calibration_skips_rows_without_an_answer():
+    items = _synthetic(50, 1.0, 5)
+    items[0]["answer"] = None  # a zero-shot held-out image: no option is correct
+    assert ue.calibration_metrics(items, 1.0, cal_cfg().calibration)["n"] == 49
+
+
+def test_new_defect_classification_known_answers():
+    def row(label, vlm, probe, split="test"):
+        return {"split": split, "label": label, "vlm_predicted": vlm, "probe_predicted": probe}
+
+    rows = [row("w/new", "w/new", "w/new"), row("w/new", "w/good", "w/new"), row("w/new", "w/old", "w/old"),
+            row("w/old", "w/new", "w/old"), row("w/good", "w/good", "w/good"), row("w/new", "w/new", "w/new", "val")]
+    rep = ue.new_defect_classification(rows, ["w/new"])
+    assert rep["n_test_new"] == 3
+    assert rep["vlm"]["recall_new"] == pytest.approx(1 / 3)
+    assert rep["vlm"]["macro_f1_new"] == pytest.approx(2 * 1 / (2 * 1 + 1 + 2))  # tp 1, fp 1, fn 2
+    assert rep["probe"]["recall_new"] == pytest.approx(2 / 3) and rep["probe"]["macro_f1_new"] == pytest.approx(0.8)
+    assert rep["probe"]["per_label_recall"] == {"w/new": pytest.approx(2 / 3)}
+    mc = rep["mcnemar_vlm_vs_probe_new"]  # (right, right), (wrong, right), (wrong, wrong)
+    assert (mc["n"], mc["only_vlm_correct"], mc["only_probe_correct"], mc["p_value"]) == (3, 0, 1, 1.0)
+    with pytest.raises(ValueError, match="no test image"):
+        ue.new_defect_classification(rows, ["w/absent"])
+
+
+# ---------------------------------------------------------------- Wave 6.5 configs and splits
+
+def test_logical_config_holds_out_exactly_the_ds_mvtec_logical_types():
+    h = raw_config(WAVE6_5_LOGICAL)["split"]["holdout_defects"]
+    assert h["mode"] == "explicit" and h["explicit"] == DS_MVTEC_LOGICAL == h["logical_labels"]
+    assert h["logical_labels"] == raw_config(WAVE6_LORA)["split"]["holdout_defects"]["logical_labels"]
+    assert choose_holdout(DS_MVTEC, h) == DS_MVTEC_LOGICAL  # every label exists and every category keeps a seen type
+    for cat in {lab.split("/")[0] for lab in DS_MVTEC_LOGICAL}:
+        assert set(DS_MVTEC[cat]) - {lab.split("/")[1] for lab in DS_MVTEC_LOGICAL}
+    assert "flip" not in DS_MVTEC["metal_nut"]  # MVTec AD's metal_nut/flip is not a DS-MVTec label
+    with pytest.raises(ValueError, match="not a defect label"):
+        choose_holdout(DS_MVTEC, {**h, "explicit": DS_MVTEC_LOGICAL + ["metal_nut/flip"]})
+
+
+def test_wave6_5_configs_differ_from_the_wave6_lora_config_only_where_intended():
+    for name, allowed in ((WAVE6_5_LOGICAL, {"mode", "seed", "min_defects_in_category", "explicit"}),
+                          (WAVE6_5_FEWSHOT, {"train_k_shot"})):
+        base, other = raw_config(WAVE6_LORA), raw_config(name)
+        hb, ho = base["split"].pop("holdout_defects"), other["split"].pop("holdout_defects")
+        assert {k for k in hb if hb[k] != ho[k]} == allowed and set(hb) == set(ho), name
+        base["run"].pop("name"), other["run"].pop("name")
+        assert base == other, name
+    assert raw_config(WAVE6_5_FEWSHOT)["split"]["holdout_defects"]["train_k_shot"] == 3
+    for name in (WAVE6, WAVE6_LORA, WAVE6_5_LOGICAL):
+        assert raw_config(name)["split"]["holdout_defects"]["train_k_shot"] is None
+
+
+def test_train_k_shot_is_optional_and_checked():
+    raw = raw_config(WAVE6)
+    del raw["split"]["holdout_defects"]["train_k_shot"]
+    assert "train_k_shot" not in validate_config(raw).split.holdout_defects.to_dict()
+    for value in (0, -2):
+        raw = raw_config(WAVE6)
+        raw["split"]["holdout_defects"]["train_k_shot"] = value
+        with pytest.raises(ConfigError, match="train_k_shot must be >= 1"):
+            validate_config(raw)
+    raw = raw_config(WAVE6_5_FEWSHOT)
+    raw["split"]["k_shot"] = 2
+    with pytest.raises(ConfigError, match="cannot both be set"):
+        validate_config(raw)
+
+
+@pytest.mark.parametrize("mutate,match", [
+    (lambda c: c.update(t_min=0.0), "t_min"),
+    (lambda c: c.update(t_min=1.5), "t_min"),
+    (lambda c: c.update(t_max=0.9), "t_max"),
+    (lambda c: c.update(ece_bins=0), "ece_bins"),
+    (lambda c: c.update(confident_p=1.0), "confident_p"),
+    (lambda c: c.pop("ece_bins"), "missing required field"),
+])
+def test_calibration_settings_are_checked(mutate, match):
+    raw = raw_config(WAVE6)
+    mutate(raw["unseen_eval"]["calibration"])
+    with pytest.raises(ConfigError, match=match):
+        validate_config(raw)
+
+
+def _fewshot_split(records, k=3):
+    cfg, _ = load_config_with_overlays(CONFIGS / WAVE6_5_FEWSHOT, [TOY_OVERLAY, TOY_UNSEEN])
+    h = cfg.split.holdout_defects.to_dict()
+    h["train_k_shot"] = k
+    return holdout_defect_split(copy.deepcopy(records), cfg.split.ratios.to_dict(), cfg.split.seed, h), cfg
+
+
+def test_fewshot_split_puts_exactly_k_groups_in_train_none_in_val(toy_records):
+    records, _ = toy_records
+    (splits, info), cfg = _fewshot_split(records)
+    held = set(info["held_out_defects"])
+    assert held == {"gadget/hole", "widget/hole"} and info["train_k_shot"] == 3
+    for lab in held:
+        train_groups = {r["merged_group"] for r in splits["train"] if r["label"] == lab}
+        test_groups = {r["merged_group"] for r in splits["test"] if r["label"] == lab}
+        assert sorted(train_groups) == info["fewshot_train_groups"][lab] and len(train_groups) == 3
+        assert len(test_groups) == 3 and not train_groups & test_groups  # 6 groups: 3 train, 0 val, 3 test
+        assert not [r for r in splits["val"] if r["label"] == lab]
+    assert info["counts"]["train_unseen"] == {"expected": 6, "actual": 6}
+    assert info["counts"]["val_unseen"] == {"expected": 0, "actual": 0}
+    assert info["counts"]["test_unseen"] == {"expected": 6, "actual": 6}
+    assert all(c["expected"] == c["actual"] for c in info["counts"].values())
+    assert info["train_unseen_per_label"] == {"gadget/hole": 3, "widget/hole": 3}
+    assert sum(len(splits[s]) for s in SPLITS) == len(records)
+    # the seen images get the same split as the zero-shot run: only the held-out images move
+    zero_h = cfg.split.holdout_defects.to_dict()
+    zero, _ = holdout_defect_split(copy.deepcopy(records), cfg.split.ratios.to_dict(), cfg.split.seed,
+                                   {**zero_h, "train_k_shot": None})
+    for s in SPLITS:
+        assert [r["sample_id"] for r in splits[s] if r["label"] not in held] == \
+            [r["sample_id"] for r in zero[s] if r["label"] not in held]
+    (_, info2), _ = _fewshot_split(records)
+    assert info2["fewshot_train_groups"] == info["fewshot_train_groups"]  # seeded per label
+
+
+def test_fewshot_split_needs_a_test_group_per_held_out_type(toy_records):
+    with pytest.raises(ValueError, match="needs >= 7"):
+        _fewshot_split(toy_records[0], k=6)
+
+
+# ---------------------------------------------------------------- Wave 6.5 calibration inside the Wave 6 toy run
+
+def test_wave6_toy_run_calibrates_on_val_and_records_e(wave6_run):
+    cfg, out, m = wave6_run
+    rep = json.loads((out / "unseen_report.json").read_text(encoding="utf-8"))
+    rows = [json.loads(x) for x in (out / "unseen_predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    cal = rep["calibration"]
+    assert cal["status"] == "fitted_on_val" and 0.05 <= cal["temperature"] <= 20.0
+    val_rows = [r for r in rows if r["split"] == "val"]
+    assert cal["n_val_fit"] == len(val_rows) == m["data"]["split_sizes"]["val"]
+    assert cal["temperature"] == pytest.approx(ue.calibrate_temperature(
+        [r["letter_logprobs"] for r in val_rows], [r["answer"] for r in val_rows], 0.05, 20.0))
+    assert cal["val"]["after"]["nll"] <= cal["val"]["before"]["nll"] + 1e-9
+    # T = 1 reproduces detector A: same val-locked threshold and the same unseen misses
+    assert cal["anomaly"]["before"]["threshold"] == pytest.approx(rep["thresholds"]["A_vlm"])
+    assert cal["anomaly"]["before"]["miss"]["unseen"]["count"] == rep["detectors"]["A_vlm"]["miss"]["unseen"]["count"]
+    for r in rows:
+        assert r["scores"]["A_cal"] == pytest.approx(
+            1 - ue.p_good_letter(r["letter_logprobs"], r["good_letter"], cal["temperature"]))
+        assert r["flags"]["E_vlm_or_probe"] == (r["flags"]["A_vlm"] or r["flags"]["B_probe"])
+    assert set(rep["mcnemar_D_vs_E"]) == {"unseen", "seen"} and rep["fewshot"] is None
+    assert m["metrics"]["unseen"]["calibration"]["temperature"] == cal["temperature"]
+    assert set(m["metrics"]["unseen"]["miss_unseen"]) == set(ue.DETECTORS)
+    val_lp = [json.loads(x) for x in (out / "val_classify_logprobs.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(val_lp) == m["counts"]["val_classify_logprobs"]["actual"] == m["data"]["split_sizes"]["val"]
+    assert all(r["answer"] in r["options"] and set(r["options"]) == set(r["letter_logprobs"]) for r in val_lp)
+
+
+def test_calibrate_cli_reproduces_the_in_run_calibration(wave6_run, tmp_path):
+    _, out, _ = wave6_run
+    rep = json.loads((out / "unseen_report.json").read_text(encoding="utf-8"))
+    assert ue.main(["calibrate", "--run-dir", str(out), "--out", str(tmp_path / "cal.json")]) == 0
+    res = json.loads((tmp_path / "cal.json").read_text(encoding="utf-8"))
+    assert res["settings_source"] == "run config" and res["status"] == "fitted_on_val"
+    assert res["temperature"] == pytest.approx(rep["calibration"]["temperature"])
+    for split in ("val", "test"):  # options rebuilt from the manifest give the same numbers as the run itself
+        assert res[split] == rep["calibration"][split]
+    assert res["anomaly"]["after"]["miss"] == rep["calibration"]["anomaly"]["after"]["miss"]
+
+
+def test_verify_manifest_flags_a_missing_val_logprobs_artifact(wave6_run):
+    _, out, m = wave6_run
+    broken = copy.deepcopy(m)
+    del broken["artifacts"]["val_classify_logprobs"]
+    assert any("val_classify_logprobs" in p for p in verify_manifest(broken, out))
+
+
+# ---------------------------------------------------------------- Wave 6.5 end to end: plain stitch run
+
+@pytest.fixture(scope="module")
+def plain_run(tmp_path_factory):
+    from conftest import toy_raw
+    from src.data.toy_mmad import make_toy_mmad, toy_fetcher
+    from src.engine import pipeline as pipeline_mod
+
+    root = tmp_path_factory.mktemp("plain")
+    toy = make_toy_mmad(root / "toy")
+    cfg = validate_config(toy_raw("stitch_dinov2_resampler_2stage_lora.yaml"))
+    manifest = pipeline_mod.run(cfg, root / "data", root / "out", "cpu", toy_fetcher(toy), GIT)
+    return root / "out", manifest
+
+
+def test_calibrate_cli_on_a_plain_run_with_and_without_val_logprobs(plain_run, tmp_path):
+    import shutil
+
+    out, m = plain_run
+    assert "val_classify_logprobs" in m["artifacts"]  # every stitch run stores its val log-probs from now on
+    res = ue.calibrate_run(out, ue.DEFAULT_SETTINGS)
+    assert res["status"] == "fitted_on_val" and res["settings_source"].endswith(WAVE6)
+    assert res["n_items"] == {"val": m["data"]["split_sizes"]["val"], "test": m["data"]["split_sizes"]["test"]}
+    assert res["anomaly"]["before"]["miss"]["unseen"]["n"] == 0  # no held-out type in a plain run
+    old = tmp_path / "old_run"  # a run from before Wave 6.5: no val log-probs
+    shutil.copytree(out, old)
+    mo = json.loads((old / "run_manifest.json").read_text(encoding="utf-8"))
+    del mo["artifacts"]["val_classify_logprobs"]
+    (old / "val_classify_logprobs.jsonl").unlink()
+    (old / "run_manifest.json").write_text(json.dumps(mo), encoding="utf-8")
+    res = ue.calibrate_run(old, ue.DEFAULT_SETTINGS)
+    assert res["status"] == "no_val_logprobs" and res["temperature"] is None and set(res["test"]) == {"before"}
+    assert res["test"]["before"]["ece"] >= 0.0 and "miss" not in res["anomaly"]["before"]
+    mo["artifacts"]["predictions"]["sha256"] = "0" * 64
+    (old / "run_manifest.json").write_text(json.dumps(mo), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not verify"):
+        ue.calibrate_run(old, ue.DEFAULT_SETTINGS)
+
+
+# ---------------------------------------------------------------- Wave 6.5 end to end: logical and few-shot configs
+
+def _toy_run(tmp_path_factory, name, overlay, tag):
+    from src.data.toy_mmad import make_toy_mmad, toy_fetcher
+    from src.engine import pipeline as pipeline_mod
+
+    root = tmp_path_factory.mktemp(tag)
+    toy = make_toy_mmad(root / "toy")
+    cfg, overlays = load_config_with_overlays(CONFIGS / name, [TOY_OVERLAY, overlay])
+    manifest = pipeline_mod.run(cfg, root / "data", root / "out", "cpu", toy_fetcher(toy), GIT, overlays=overlays)
+    return cfg, root / "out", manifest
+
+
+@pytest.fixture(scope="module")
+def logical_run(tmp_path_factory):
+    return _toy_run(tmp_path_factory, WAVE6_5_LOGICAL, TOY_UNSEEN_EXPLICIT, "logical")
+
+
+@pytest.fixture(scope="module")
+def fewshot_run(tmp_path_factory):
+    return _toy_run(tmp_path_factory, WAVE6_5_FEWSHOT, TOY_UNSEEN, "fewshot")
+
+
+def _verified(out, m):
+    assert m["status"] == "completed"
+    assert verify_manifest(json.loads((out / "run_manifest.json").read_text(encoding="utf-8")), out) == []
+    for name, art in m["artifacts"].items():
+        assert sha256_file(out / art["path"]) == art["sha256"], name
+    audit = m["freeze_audit"]  # frozen DINOv2 and base LLM weights identical from Stage 1 start to Stage 2 end
+    assert audit["passed"] and audit["scope"] == "stage1_start_to_stage2_end"
+    assert audit["vision_sha256_before"] == audit["vision_sha256_after"]
+    assert audit["llm_sha256_before"] == audit["llm_sha256_after"]
+    assert audit["lora"]["stage1_unchanged"] is True and audit["lora"]["n_changed_in_training"] > 0
+
+
+def test_logical_toy_run_holds_out_the_explicit_list(logical_run):
+    _, out, m = logical_run
+    _verified(out, m)
+    assert m["run_name"] == "unseen_logical_dinov2_resampler_hires518_2stage_lora__toy_tiny__toy_unseen_explicit"
+    h = m["data"]["holdout"]
+    assert h["mode"] == "explicit" and h["held_out_defects"] == ["widget/hole"] == h["logical_held_out"]
+    assert m["counts"]["holdout_train_unseen"]["actual"] == 0 and m["counts"]["holdout_val_unseen"]["actual"] == 0
+    rep = json.loads((out / "unseen_report.json").read_text(encoding="utf-8"))
+    d = rep["detectors"]
+    assert d["B_probe"]["miss"]["unseen_logical"]["n"] == 6 and d["C_knn"]["miss"]["unseen_structural"]["n"] == 0
+    assert rep["mcnemar_D_vs_E"]["unseen"]["n"] == 6 and rep["calibration"]["status"] == "fitted_on_val"
+    assert "gadget/hole" in m["data"]["split_labels"]["train"]  # only the listed type is held out
+
+
+def test_fewshot_toy_run_trains_on_three_groups_per_new_type(fewshot_run):
+    _, out, m = fewshot_run
+    _verified(out, m)
+    h = m["data"]["holdout"]
+    assert h["train_k_shot"] == 3 and {k: len(v) for k, v in h["fewshot_train_groups"].items()} == \
+        {"gadget/hole": 3, "widget/hole": 3}
+    assert m["counts"]["holdout_train_unseen"] == {"expected": 6, "actual": 6}
+    assert m["counts"]["holdout_val_unseen"] == {"expected": 0, "actual": 0}
+    assert m["counts"]["holdout_test_unseen"] == {"expected": 6, "actual": 6}
+    assert {"gadget/hole", "widget/hole"} <= set(m["data"]["split_labels"]["train"])
+    assert not {"gadget/hole", "widget/hole"} & set(m["data"]["split_labels"]["val"])
+    assert m["metrics"]["stage1"]["n_classes"] == 6  # the new types are Stage 1 classes
+    preds = [json.loads(x) for x in (out / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    new = [p for p in preds if p["task"] == "classify" and p["label"].endswith("/hole")]
+    assert len(new) == 6 and all(p["answer"] is not None and len(p["letter_logprobs"]) == 3 for p in new)
+    rep = json.loads((out / "unseen_report.json").read_text(encoding="utf-8"))
+    fs = rep["fewshot"]
+    assert fs["train_k_shot"] == 3 and fs["new_labels"] == ["gadget/hole", "widget/hole"] and fs["n_test_new"] == 6
+    for who in ("vlm", "probe"):
+        assert 0.0 <= fs[who]["macro_f1_new"] <= 1.0 and 0.0 <= fs[who]["recall_new"] <= 1.0
+    assert rep["detectors"]["A_vlm"]["miss"]["unseen"]["n"] == 6
+    assert m["metrics"]["unseen"]["fewshot"]["vlm"]["macro_f1_new"] == fs["vlm"]["macro_f1_new"]
+    assert rep["calibration"]["test"]["before"]["n"] == rep["n_images"]["test"]  # every test image is answerable
+
+
+def test_fewshot_manifest_is_rejected_if_val_gets_a_new_type_image(fewshot_run):
+    _, out, m = fewshot_run
+    broken = copy.deepcopy(m)
+    broken["data"]["holdout"]["counts"]["val_unseen"]["actual"] = 1
+    assert any("held-out" in p for p in verify_manifest(broken, out))
+    broken = copy.deepcopy(m)
+    broken["data"]["holdout"]["counts"]["train_unseen"]["actual"] = 7
+    assert any("held-out" in p for p in verify_manifest(broken, out))
+
+
+def test_compare_sessions_reads_a_fewshot_run(fewshot_run):
+    from colab.compare_sessions import parse_classify
+
+    _, out, m = fewshot_run
+    rows = [json.loads(x) for x in (out / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    parsed = parse_classify(m, rows)  # raises unless the rebuilt options (new types included) match the run
+    assert sum(v["label"].endswith("/hole") and v["p_true"] is not None for v in parsed.values()) == 6

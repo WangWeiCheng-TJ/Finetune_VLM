@@ -108,3 +108,47 @@ D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval aggregate --reports
 ## 8. 這一波不做的事
 
 不追Macro-F1，不開Vision-LoRA，不做template差分，不把熱圖注入Resampler。每一項都會讓結果無法歸因，或在MVTec上量不到晶圓廠的物理；等這一波的數字出來再決定。
+
+## 9. Wave 6.5增補(Round 3之後、跑任何held-out run之前加入)
+
+第1~8節不動，5條準則仍是唯一的事先裁決。Round 3提出三個缺口(`docs/tsmc_vlm_debate_report.md`第三節)，這一節補三件事，判讀方式同樣在跑之前寫死。
+
+### 9.1 第五個判定器E = A OR B
+
+- `E_vlm_or_probe`：A或B任一個超過自己在val鎖好的門檻就攔下，與D同樣沒有連續分數、不算AUROC。A、B的門檻與第3節相同，沒有為E另外調。
+- 動機：Round 2在封閉類別test上看到VLM漏9張、probe漏12張、只重疊2張，兩者OR剩2/219；D卻選了A OR C。
+- `unseen_report.json`的`mcnemar_D_vs_E`對未見與已見瑕疵各做一次exact McNemar(只數「D攔E漏」與「E攔D漏」)。
+- 判讀：E在未見瑕疵少漏、且p<`mcnemar_alpha`時，級聯的另一半改用probe(全域池化特徵)；兩者不顯著時，報「D、E無法區分」，不挑數字較好的那個寫進架構。
+
+### 9.2 只用val擬合的溫度校正(A_cal)
+
+- `unseen_eval.calibration`：`t_min: 0.05`、`t_max: 20.0`、`ece_bins: 10`、`confident_p: 0.9`。
+- T是讓val classify題答案字母的平均NLL最小的單一純量；log-prob除以T等於logit除以T(log normaliser在選項內的softmax裡抵銷)，NLL對1/T是凸函數，在`[1/t_max, 1/t_min]`做有界一維搜尋。test的log-prob不進這個函式，`tests/test_unseen_defect_escape.py`把test改成任意值後檢查T不變。
+- T凍結後套到val與test：報NLL、ECE、p≥0.9預測數與答對率、AUROC(test正常圖對all/seen/unseen瑕疵)，以及在val正常圖重鎖門檻後的漏檢率與誤報率。T=1那一組必須與A完全一致(同一個門檻、同樣的未見漏檢)。
+- 每個有classify題的stitch run都寫`val_classify_logprobs.jsonl`；Wave 6.5之前的run沒有這個檔，`calibrate`子命令只報test在T=1的數字，不在test上擬合T。
+- 判讀：(1)test ECE下降、p≥0.9答對率接近0.9，代表高信心是溫度問題；(2)AUROC變動小於0.005且未見漏檢沒有下降，代表校正修的是回報的信心，不是攔截能力，LoRA與凍結LLM在漏檢上的比較仍看AUROC與3個seed。
+
+### 9.3 顯式logical未見測試
+
+- `configs/unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml`：`mode: explicit`，held-out清單就是第2.1節事先列的6個`logical_labels`。MVTec AD的`metal_nut/flip`不在DS-MVTec的標籤裡，所以不列。4個相關category都還保有已見瑕疵類型(cable 5種、capsule 4種、pill 5種、transistor 3種)。
+- 這個run的`unseen`子集全部是logical，回答seed=0切分答不了的那一題：patch級的C與全域池化的B，誰在logical anomaly上漏得多，以及E是否補上D的缺口。
+- 判讀：B與C在未見logical瑕疵上的漏檢張數直接列出、只記數字；架構上的判讀照9.1看D vs E，在這個全logical的切分上E顯著少漏，才把「patch級kNN對logical anomaly有結構性盲點」寫進架構。
+
+### 9.4 3-shot新瑕疵導入
+
+- `configs/fewshot3_dinov2_resampler_hires518_2stage_lora.yaml`與Wave 6 LoRA版只差`split.holdout_defects.train_k_shot: 3`：同樣14種held-out類型，每種用`random.Random("0:fewshot:<label>")`抽3個merged group進train，val零張，其餘進test。已見影像的切法與0-shot完全相同(測試逐張比對)。
+- 新類型會出現在classify選項與Stage 1分類頭裡，答案不再是null。`counts.holdout_train_unseen`預期值是那3個group的影像數，`holdout_val_unseen`預期0；`verify_manifest`兩項都比對。
+- `unseen_report.json`的`fewshot`：VLM與probe在新類型上的Macro-F1(以全部test影像算precision)、recall、逐類recall，以及兩者在新類型影像上逐張對錯的exact McNemar。VLM已知物件類別、只在該類選項裡選；probe在全部標籤裡選，題目較難。
+- 判讀：probe的新類型recall不低於VLM，新瑕疵導入走分類器(ADC)那條路，VLM維持描述的角色；VLM較高且McNemar p<0.05，才把「新瑕疵導入」算成VLM的位置。
+
+### 9.5 執行
+
+```powershell
+# 本地toy：logical config疊toy_unseen_explicit.yaml(顯式清單換成widget/hole)，3-shot config疊toy_unseen.yaml
+D:\Program\envs\pytorch\python.exe -m src.engine.pipeline --config configs/unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml `
+    --overlay configs/overlays/toy_tiny.yaml --overlay configs/overlays/toy_unseen_explicit.yaml ...
+# 已完成的run重算溫度校正(唯讀；沒有val_classify_logprobs.jsonl時只報test的T=1數字)
+D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval calibrate --run-dir <RUN_DIR> --out calibration.json
+```
+
+Colab notebook開`RUN_WAVE6_5=True`；`WAVE6_SEEDS`同樣套用到這2組。

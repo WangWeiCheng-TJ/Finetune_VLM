@@ -3,7 +3,9 @@
 A manifest records what a run actually used and processed: the full config, model ids and
 revisions, git commit, artifact SHA256s (incl. ``lora.pt`` of an LLM-LoRA run), the freeze audit of the
 frozen backbones, expected vs. actual sample counts and every deviation from the original config. A Wave 6
-run (``split.holdout_defects``) must also carry its held-out split record and the two unseen-defect artifacts.
+run (``split.holdout_defects``) must also carry its held-out split record, the two unseen-defect artifacts and
+``val_classify_logprobs.jsonl`` (the data of its temperature fit); a few-shot run (``train_k_shot``) must show exactly
+its k-shot images of the held-out types in train and none in val.
 Count mismatches raise immediately instead of being written down as a warning.
 """
 from __future__ import annotations
@@ -158,11 +160,19 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
             elif "align" in manifest["config"] and rec.get("stage1_unchanged") is not True:
                 problems.append("two-stage LLM-LoRA run without proof that Stage 1 left LoRA unchanged")
     if manifest["config"].get("split", {}).get("holdout_defects"):  # Wave 6 unseen-defect run
-        missing_art = [a for a in ("unseen_report", "unseen_predictions") if a not in manifest["artifacts"]]
+        missing_art = [a for a in ("unseen_report", "unseen_predictions", "val_classify_logprobs")
+                       if a not in manifest["artifacts"]]
         if missing_art:
             problems.append(f"held-out defect run without the artifacts {missing_art}")
-        counts = (manifest["data"].get("holdout") or {}).get("counts", {})
-        leaked = [k for k in ("train_unseen", "val_unseen") if counts.get(k, {}).get("actual") != 0]
+        holdout = manifest["data"].get("holdout") or {}
+        counts = holdout.get("counts", {})
+        if holdout.get("train_k_shot") is None:  # zero-shot: no held-out image in train or val
+            leaked = [k for k in ("train_unseen", "val_unseen") if counts.get(k, {}).get("actual") != 0]
+        else:  # few-shot: train holds exactly the drawn k-shot images, val none
+            leaked = [k for k in ("train_unseen", "val_unseen")
+                      if k not in counts or counts[k]["actual"] != counts[k]["expected"]]
+            if counts.get("val_unseen", {}).get("expected") != 0:
+                leaked.append("val_unseen")
         if not counts or leaked:
             problems.append(f"held-out defect images not proven absent from train/val: {leaked or 'no record'}")
     return problems

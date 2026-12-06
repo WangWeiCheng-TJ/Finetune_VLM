@@ -12,6 +12,8 @@ appears in test. Four anomaly scores are compared on the eval images, higher = m
                ``knn_to_normal`` heatmap of ``colab/plot_diagnostics.py``).
 - ``D_cascade`` A OR C: flagged when either single detector is over its own threshold (fixed before any test
                number was seen).
+- ``E_vlm_or_probe`` A OR B (Wave 6.5): the same rule with the probe, the pair Round 2 found most complementary on
+               the closed-set test (VLM 9 and probe 12 misses of 219, 2 shared).
 
 Every threshold is locked on the val *normal* images only, at the ``unseen_eval.fpr_budget`` false-positive
 budget: ``t`` is the (k+1)-th largest val normal score with k = floor(budget * n), and an image is flagged when
@@ -25,7 +27,14 @@ cell of the GT mask centroid (against the best constant claim), and which seen l
 each unseen defect under. The five pre-registered reading rules (``docs/wave6_unseen_protocol.md``) are applied
 to these numbers; rule 5 needs the reports of several ``run.seed`` values and is decided by ``aggregate``.
 
+Wave 6.5 adds, outside the five pre-registered rules: the exact McNemar test of D vs E (unseen and seen defects);
+the temperature calibration of the classify answer (``calibrate_temperature``: one scalar T fitted on the val
+log-probs only, then frozen and applied to test as ``A_cal``; ECE, high-confidence counts, anomaly AUROC and the
+val-locked miss rate before and after); and, for a ``train_k_shot`` run, the classification of the new defect types
+by the VLM and by the probe (``new_defect_classification``).
+
     python -m src.engine.unseen_eval aggregate --reports RUN_A/unseen_report.json RUN_B/... --out rule5.json
+    python -m src.engine.unseen_eval calibrate --run-dir RUN_DIR [--out calibration.json]
 """
 from __future__ import annotations
 
@@ -40,12 +49,13 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from src.data.defect_dataset import ImageRecordDataset, collate_images
-from src.engine.evaluator import keyword_hits, words
+from src.data.defect_dataset import ImageRecordDataset, classify_options, collate_images
+from src.engine.evaluator import keyword_hits, macro_f1, words
 from src.models.dinov2_probe import Standardizer, fit_ridge, knn_captions
 
-DETECTORS = ("A_vlm", "B_probe", "C_knn", "D_cascade")
-SCORED = ("A_vlm", "B_probe", "C_knn")  # D has no score of its own, only the OR of two flags
+DETECTORS = ("A_vlm", "B_probe", "C_knn", "D_cascade", "E_vlm_or_probe")
+SCORED = ("A_vlm", "B_probe", "C_knn")  # D and E have no score of their own, only the OR of two flags
+CASCADES = {"D_cascade": ("A_vlm", "C_knn"), "E_vlm_or_probe": ("A_vlm", "B_probe")}
 SUBSETS = ("all", "seen", "unseen", "seen_structural", "seen_logical", "unseen_structural", "unseen_logical")
 GRID_NAMES = (("upper left", "upper center", "upper right"), ("middle left", "center", "middle right"),
               ("lower left", "lower center", "lower right"))
@@ -152,16 +162,27 @@ def rate_with_ci(k: int, n: int, level: float) -> dict:
 
 # ---------------------------------------------------------------- the three scores
 
-def p_good(letter_logprobs: dict[str, float], options: dict[str, str]) -> float:
-    """p(good) of one classify sample: softmax over the sample's own option letters, read at the ``good`` letter."""
-    if set(letter_logprobs) != set(options):
-        raise ValueError("letter log-probs and options cover different letters")
+def good_letter(options: dict[str, str]) -> str:
+    """The option letter of ``good`` (it must appear exactly once)."""
     good = [k for k, v in options.items() if v == "good"]
     if len(good) != 1:
         raise ValueError(f"classify options must contain 'good' exactly once, got {options}")
-    top = max(letter_logprobs.values())
-    z = sum(math.exp(v - top) for v in letter_logprobs.values())
-    return math.exp(letter_logprobs[good[0]] - top) / z
+    return good[0]
+
+
+def p_good_letter(letter_logprobs: dict[str, float], good: str, temperature: float = 1.0) -> float:
+    """softmax(log-prob / T) over the sample's own option letters, read at the letter ``good``."""
+    scaled = {k: v / temperature for k, v in letter_logprobs.items()}
+    top = max(scaled.values())
+    z = sum(math.exp(v - top) for v in scaled.values())
+    return math.exp(scaled[good] - top) / z
+
+
+def p_good(letter_logprobs: dict[str, float], options: dict[str, str], temperature: float = 1.0) -> float:
+    """p(good) of one classify sample at temperature T (T = 1: the model as trained)."""
+    if set(letter_logprobs) != set(options):
+        raise ValueError("letter log-probs and options cover different letters")
+    return p_good_letter(letter_logprobs, good_letter(options), temperature)
 
 
 def probe_margin_scores(train_x: np.ndarray, train_labels: list[str], eval_x: np.ndarray,
@@ -314,6 +335,12 @@ def location_report(captions: list[str], cells: list[tuple[int, int]], grid_word
 
 # ---------------------------------------------------------------- detector evaluation (pure, on rows)
 
+def paired_catches(rows: list[dict], x: str, y: str) -> tuple[int, int]:
+    """Discordant catches of detectors x and y on the same defect rows: (only x flags, only y flags)."""
+    return (sum(r["flags"][x] and not r["flags"][y] for r in rows),
+            sum(r["flags"][y] and not r["flags"][x] for r in rows))
+
+
 def subset_mask(rows: list[dict], name: str) -> list[bool]:
     """Which test defect rows belong to subset ``name`` (normal rows never do)."""
     def keep(r):
@@ -331,8 +358,9 @@ def evaluate_detectors(rows: list[dict], ucfg) -> dict:
     """Lock thresholds on val normal rows, then score the test rows. Pure function of the rows and the config.
 
     Each row: ``split`` (val/test), ``is_anomalous``, ``unseen``, ``logical`` and ``scores`` {A_vlm, B_probe,
-    C_knn}. Adds ``flags`` {A, B, C, D} to every row in place and returns thresholds, val / test FPR, AUROC and
-    per-subset miss rates for each detector, and the McNemar test of A vs C on the unseen defects.
+    C_knn}. Adds ``flags`` {A, B, C, D, E} to every row in place and returns thresholds, val / test FPR, AUROC and
+    per-subset miss rates for each detector, the McNemar test of A vs C on the unseen defects and the McNemar test
+    of D vs E on the unseen and on the seen defects.
     """
     val_normal = [r for r in rows if r["split"] == "val" and not r["is_anomalous"]]
     test = [r for r in rows if r["split"] == "test"]
@@ -341,7 +369,8 @@ def evaluate_detectors(rows: list[dict], ucfg) -> dict:
     thresholds = {d: lock_threshold([r["scores"][d] for r in val_normal], ucfg.fpr_budget) for d in SCORED}
     for r in rows:
         f = {d: r["scores"][d] > thresholds[d] for d in SCORED}
-        f["D_cascade"] = f["A_vlm"] or f["C_knn"]
+        for name, (x, y) in CASCADES.items():
+            f[name] = f[x] or f[y]
         r["flags"] = f
     level = ucfg.ci_level
     out = {"thresholds": thresholds, "n_val_normal": len(val_normal), "detectors": {}}
@@ -360,10 +389,15 @@ def evaluate_detectors(rows: list[dict], ucfg) -> dict:
             rec["auroc"] = None  # a rule on two flags has no ranking score
         out["detectors"][d] = rec
     unseen = [r for r in test if r["is_anomalous"] and r["unseen"]]
-    b = sum(r["flags"]["A_vlm"] and not r["flags"]["C_knn"] for r in unseen)  # only A catches
-    c = sum(r["flags"]["C_knn"] and not r["flags"]["A_vlm"] for r in unseen)  # only C catches
+    b, c = paired_catches(unseen, "A_vlm", "C_knn")  # only A catches, only C catches
     out["mcnemar_A_vs_C_unseen"] = {"n_unseen": len(unseen), "only_A_catches": b, "only_C_catches": c,
                                     "p_value": mcnemar_exact(b, c)}
+    out["mcnemar_D_vs_E"] = {}
+    for side in ("unseen", "seen"):
+        sub = [r for r in test if r["is_anomalous"] and r["unseen"] == (side == "unseen")]
+        b, c = paired_catches(sub, "D_cascade", "E_vlm_or_probe")
+        out["mcnemar_D_vs_E"][side] = {"n": len(sub), "only_D_catches": b, "only_E_catches": c,
+                                       "p_value": mcnemar_exact(b, c)}
     return out
 
 
@@ -395,6 +429,177 @@ def explanation_report(rows: list[dict], ucfg, morphology: list[str]) -> dict:
                         "constant_floor": constant_claim_floor(cells), "uniform_cell_floor": 1 / 9,
                         "gt_cells": {GRID_NAMES[r][c]: n for (r, c), n in sorted(Counter(cells).items())}}}
     return rep
+
+
+# ---------------------------------------------------------------- Wave 6.5: temperature calibration of A
+
+def option_matrix(letter_logprobs: list[dict[str, float]], answers: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """[N, K] option log-probs (letters sorted per sample, padded with -inf to the widest sample's K) and the [N]
+    column of each answer letter."""
+    if len(letter_logprobs) != len(answers) or not answers:
+        raise ValueError("option_matrix needs equally long, non-empty log-prob and answer lists")
+    width = max(len(lp) for lp in letter_logprobs)
+    lp = np.full((len(answers), width), -np.inf)
+    idx = np.empty(len(answers), dtype=np.int64)
+    for i, (d, a) in enumerate(zip(letter_logprobs, answers, strict=True)):
+        letters = sorted(d)
+        lp[i, :len(letters)] = [d[k] for k in letters]
+        idx[i] = letters.index(a)  # raises if the answer is not one of the sample's letters
+        if not all(math.isfinite(d[k]) for k in letters):
+            raise FloatingPointError(f"non-finite option log-prob in row {i}")
+    return lp, idx
+
+
+def scaled_log_softmax(lp: np.ndarray, temperature: float) -> np.ndarray:
+    """[N, K] log softmax of lp / T over each row's options (padding stays -inf)."""
+    from scipy.special import logsumexp
+
+    z = lp / temperature
+    return z - logsumexp(z, axis=1, keepdims=True)
+
+
+def mean_nll(lp: np.ndarray, idx: np.ndarray, temperature: float) -> float:
+    """Mean negative log-likelihood of the answer letters under softmax(lp / T)."""
+    return float(-scaled_log_softmax(lp, temperature)[np.arange(len(idx)), idx].mean())
+
+
+def calibrate_temperature(letter_logprobs: list[dict[str, float]], answers: list[str], t_min: float,
+                          t_max: float) -> float:
+    """The single T in [t_min, t_max] minimising the mean NLL of softmax(log-probs / T) at the answer letters.
+
+    Takes the val log-probs only (the caller never passes test rows). With beta = 1 / T the NLL is
+    logsumexp(beta * lp) - beta * lp[answer], convex in beta, so a bounded scalar search over beta in
+    [1 / t_max, 1 / t_min] finds the global minimum. Dividing log-probs by T equals dividing the logits by T: the
+    log-normaliser is a per-sample constant that cancels in the softmax over the options.
+    """
+    from scipy.optimize import minimize_scalar
+
+    lp, idx = option_matrix(letter_logprobs, answers)
+    res = minimize_scalar(lambda beta: mean_nll(lp, idx, 1.0 / beta), bounds=(1.0 / t_max, 1.0 / t_min),
+                          method="bounded", options={"xatol": 1e-10})
+    if not res.success:
+        raise RuntimeError(f"temperature search did not converge: {res.message}")
+    t = float(1.0 / res.x)
+    if mean_nll(lp, idx, t) > mean_nll(lp, idx, 1.0) + 1e-9:  # T = 1 is inside the range, so never worse
+        raise AssertionError(f"fitted T={t} has a higher val NLL than T=1")
+    return t
+
+
+def expected_calibration_error(conf, correct, n_bins: int) -> float:
+    """sum over equal-width confidence bins (lo, hi] of |bin| / n * |accuracy(bin) - mean confidence(bin)|."""
+    conf, correct = np.asarray(conf, dtype=np.float64), np.asarray(correct, dtype=np.float64)
+    if conf.size == 0:
+        raise ValueError("no prediction to compute the ECE on")
+    b = np.clip(np.ceil(conf * n_bins - 1e-9).astype(np.int64) - 1, 0, n_bins - 1)  # 1e-9: 0.9 * 10 > 9.0
+    ece = 0.0
+    for k in range(n_bins):
+        m = b == k
+        if m.any():
+            ece += m.sum() / conf.size * abs(correct[m].mean() - conf[m].mean())
+    return float(ece)
+
+
+def calibration_metrics(items: list[dict], temperature: float, cal) -> dict:
+    """NLL, accuracy, ECE and high-confidence count / accuracy of the classify answer at temperature T.
+
+    ``items``: rows with ``letter_logprobs`` and ``answer`` (a letter; rows whose answer is None, the held-out types
+    of a zero-shot run, have no correct option and are left out). Confidence = the largest option probability;
+    T rescales the confidence only, the argmax (so the accuracy) does not move.
+    """
+    answered = [it for it in items if it["answer"] is not None]
+    lp, idx = option_matrix([it["letter_logprobs"] for it in answered], [it["answer"] for it in answered])
+    logp = scaled_log_softmax(lp, temperature)
+    prob = np.exp(logp)
+    conf, correct = prob.max(axis=1), prob.argmax(axis=1) == idx
+    hi = conf >= cal.confident_p
+    return {"n": len(answered), "nll": float(-logp[np.arange(len(idx)), idx].mean()),
+            "accuracy": float(correct.mean()), "ece": expected_calibration_error(conf, correct, cal.ece_bins),
+            "confident": {"min_p": cal.confident_p, "n": int(hi.sum()), "n_correct": int((hi & correct).sum()),
+                          "accuracy": float(correct[hi].mean()) if hi.any() else None}}
+
+
+def anomaly_record(val_items: list[dict] | None, test_items: list[dict], temperature: float, ucfg) -> dict:
+    """1 - p(good) at temperature T as the anomaly score: test AUROC (normal vs all / seen / unseen defects) and,
+    when val items exist, the val-normal threshold at ``fpr_budget`` with the val / test FPR and test miss rates."""
+    def score(it):
+        return 1.0 - p_good_letter(it["letter_logprobs"], it["good_letter"], temperature)
+
+    normal = [it for it in test_items if not it["is_anomalous"]]
+    groups = {"all": [it for it in test_items if it["is_anomalous"]]}
+    groups["seen"] = [it for it in groups["all"] if not it["unseen"]]
+    groups["unseen"] = [it for it in groups["all"] if it["unseen"]]
+    rec = {"auroc": {}}
+    for name, defects in groups.items():
+        pair = normal + defects
+        rec["auroc"][name] = auroc([score(it) for it in pair], [it["is_anomalous"] for it in pair])
+    if val_items is None:
+        return rec
+    val_normal = [score(it) for it in val_items if not it["is_anomalous"]]
+    t = lock_threshold(val_normal, ucfg.fpr_budget)
+    rec["threshold"] = t
+    rec["val_fpr"] = rate_with_ci(sum(v > t for v in val_normal), len(val_normal), ucfg.ci_level)
+    rec["test_fpr"] = rate_with_ci(sum(score(it) > t for it in normal), len(normal), ucfg.ci_level)
+    rec["miss"] = {name: rate_with_ci(sum(score(it) <= t for it in defects), len(defects), ucfg.ci_level)
+                   for name, defects in groups.items()}
+    return rec
+
+
+def calibration_report(val_items: list[dict] | None, test_items: list[dict], ucfg) -> dict:
+    """``A_cal``: T fitted on the val items alone, frozen, then applied to test; every number before (T = 1) and after.
+
+    Items: ``letter_logprobs``, ``good_letter``, ``answer`` (letter or None), ``is_anomalous``, ``unseen``.
+    ``val_items`` None (a run that never stored val log-probs): no T is fitted and only the test numbers at T = 1
+    are reported (``status: no_val_logprobs``). ``ucfg`` needs ``fpr_budget``, ``ci_level`` and ``calibration``.
+    """
+    cal = ucfg.calibration
+    out = {"settings": cal.to_dict(), "fpr_budget": ucfg.fpr_budget}
+    if val_items is None:
+        out.update(status="no_val_logprobs", temperature=None, n_val_fit=0)
+        temps = {"before": 1.0}
+    else:
+        answered = [it for it in val_items if it["answer"] is not None]
+        t = calibrate_temperature([it["letter_logprobs"] for it in answered], [it["answer"] for it in answered],
+                                  cal.t_min, cal.t_max)
+        out.update(status="fitted_on_val", temperature=t, n_val_fit=len(answered))
+        temps = {"before": 1.0, "after": t}
+    for split, items in (("val", val_items), ("test", test_items)):
+        if items is not None:
+            out[split] = {name: calibration_metrics(items, t, cal) for name, t in temps.items()}
+    out["anomaly"] = {name: anomaly_record(val_items, test_items, t, ucfg) for name, t in temps.items()}
+    return out
+
+
+# ---------------------------------------------------------------- Wave 6.5: few-shot onboarding
+
+def new_defect_classification(rows: list[dict], new_labels: list[str]) -> dict:
+    """VLM and probe on the new defect types of a ``train_k_shot`` run (test rows only).
+
+    Macro-F1 over the new labels on all test rows (predicting a new label for any other image counts against its
+    precision), recall on the new-type images, per-label recall and the exact McNemar test of the two on the
+    new-type images (paired: right / wrong per image). The VLM chooses among its own category's options (category
+    given); the probe chooses among all labels.
+    """
+    test = [r for r in rows if r["split"] == "test"]
+    y = [r["label"] for r in test]
+    new = sorted(new_labels)
+    out = {"new_labels": new, "n_test_new": sum(t in new for t in y)}
+    if out["n_test_new"] == 0:
+        raise ValueError("no test image of a new defect type")
+    for who, key in (("vlm", "vlm_predicted"), ("probe", "probe_predicted")):
+        pred = [r[key] for r in test]
+        pairs = [(t, p) for t, p in zip(y, pred, strict=True) if t in new]
+        per_label = {}
+        for lab in new:
+            preds = [p for t, p in pairs if t == lab]
+            if preds:
+                per_label[lab] = sum(p == lab for p in preds) / len(preds)
+        out[who] = {"macro_f1_new": macro_f1(y, pred, new), "recall_new": sum(t == p for t, p in pairs) / len(pairs),
+                    "per_label_recall": per_label}
+    hits = [(r["vlm_predicted"] == r["label"], r["probe_predicted"] == r["label"]) for r in test if r["label"] in new]
+    b, c = sum(v and not q for v, q in hits), sum(q and not v for v, q in hits)
+    out["mcnemar_vlm_vs_probe_new"] = {"n": len(hits), "only_vlm_correct": b, "only_probe_correct": c,
+                                       "p_value": mcnemar_exact(b, c)}
+    return out
 
 
 # ---------------------------------------------------------------- pre-registered reading rules
@@ -494,8 +699,9 @@ def aggregate(reports: list[dict]) -> dict:
 def build_rows(cfg, holdout: dict, splits: dict, image_root, val_letters: dict, preds: list[dict],
                samples: dict, probe: dict, knn: dict[str, float], probe_margin: dict[str, np.ndarray],
                knn_caption_by_id: dict[str, str]) -> list[dict]:
-    """One row per val and test image with its three scores and (test only) caption, nearest training caption,
-    probe prediction and GT mask cell."""
+    """One row per val and test image with its three scores, the classify option log-probs (``letter_logprobs``,
+    ``good_letter``, ``answer``; Wave 6.5 calibration) and (test only) caption, nearest training caption, probe
+    prediction and GT mask cell."""
     held, logical = set(holdout["held_out_defects"]), set(holdout["logical_labels"])
     cls = {s["record_id"]: s for split in ("val", "test") for s in samples[split] if s["task"] == "classify"}
     test_letters = {p["sample_id"]: p["letter_logprobs"] for p in preds if p["task"] == "classify"}
@@ -513,7 +719,8 @@ def build_rows(cfg, holdout: dict, splits: dict, image_root, val_letters: dict, 
                    "is_anomalous": r["is_anomalous"], "unseen": r["label"] in held, "logical": r["label"] in logical,
                    "scores": {"A_vlm": 1.0 - p_good(lp, s["options"]), "B_probe": float(margins[r["sample_id"]]),
                               "C_knn": knn[r["sample_id"]]},
-                   "vlm_predicted": f"{r['category']}/{s['options'][pred_letter]}"}
+                   "vlm_predicted": f"{r['category']}/{s['options'][pred_letter]}",
+                   "letter_logprobs": lp, "good_letter": good_letter(s["options"]), "answer": s["answer"]}
             if split == "test":
                 row.update(probe_predicted=probe_pred[r["sample_id"]], caption=captions[r["sample_id"]],
                            knn_caption=knn_caption_by_id[r["sample_id"]], reference=r["caption"], gt_cell=None)
@@ -525,17 +732,17 @@ def build_rows(cfg, holdout: dict, splits: dict, image_root, val_letters: dict, 
     return rows
 
 
-def run_unseen_eval(cfg, model, scorer, samples: dict, preds: list[dict], probe: dict, splits: dict,
-                    holdout: dict, image_root, device: str) -> tuple[dict, list[dict]]:
-    """All four detectors, the explanation checks and the rules for one trained stitch run.
+def run_unseen_eval(cfg, model, samples: dict, preds: list[dict], val_letters: dict[str, dict], probe: dict,
+                    splits: dict, holdout: dict, image_root, device: str) -> tuple[dict, list[dict]]:
+    """All five detectors, the explanation checks, the rules, the temperature calibration and (``train_k_shot``)
+    the new-type classification for one trained stitch run.
 
     ``samples``: task samples per split; ``preds``: the test predictions (classify letter log-probs, captions);
+    ``val_letters``: classify sample id -> option log-probs on val (the only input of the temperature fit);
     ``probe``: the result of ``pipeline.probe_features`` (with ``features`` and ``best_lambda``). Returns the
     report and the per-image rows (val and test) for ``unseen_predictions.jsonl``.
     """
     u = cfg.unseen_eval
-    val_cls = [s for s in samples["val"] if s["task"] == "classify"]
-    val_letters = scorer.letter_scores(val_cls)
     feats = probe["features"]
     xtr, rtr = feats["train"]
     margins = {split: probe_margin_scores(xtr, [r["label"] for r in rtr], feats[split][0],
@@ -552,37 +759,155 @@ def run_unseen_eval(cfg, model, scorer, samples: dict, preds: list[dict], probe:
     expl["vlm_misclassification"] = misclassification(rows, "vlm_predicted")
     expl["probe_misclassification"] = misclassification(rows, "probe_predicted")
     test = [r for r in rows if r["split"] == "test"]
+    calibration = calibration_report([r for r in rows if r["split"] == "val"], test, u)
+    for r in rows:  # A_cal: the val-fitted T applied to every row (recorded, not one of the five detectors)
+        r["scores"]["A_cal"] = 1.0 - p_good_letter(r["letter_logprobs"], r["good_letter"], calibration["temperature"])
+    k = holdout.get("train_k_shot")
     report = {"run_name": cfg.run.name, "run_seed": cfg.run.seed, "split_seed": cfg.split.seed,
               "held_out_defects": holdout["held_out_defects"], "logical_labels": holdout["logical_labels"],
-              "unseen_eval": u.to_dict(),
+              "train_k_shot": k, "unseen_eval": u.to_dict(),
               "n_images": {"val": sum(r["split"] == "val" for r in rows), "test": len(test),
                            "test_normal": sum(not r["is_anomalous"] for r in test),
                            "test_seen_defect": sum(r["is_anomalous"] and not r["unseen"] for r in test),
                            "test_unseen_defect": sum(r["unseen"] for r in test)},
-              **det, "explanation": expl}
+              **det, "explanation": expl, "calibration": calibration,
+              "fewshot": None if k is None else {"train_k_shot": k, **new_defect_classification(
+                  rows, holdout["held_out_defects"])}}
     report["verdicts"] = verdicts(det, expl, u)
     return report, rows
 
 
 def summary(report: dict) -> dict:
-    """Compact record for ``run_manifest.json`` metrics: unseen / seen miss rates, test FPR and rule outcomes."""
+    """Compact record for ``run_manifest.json`` metrics: unseen / seen miss rates, test FPR, rule outcomes, the
+    D vs E test, the calibration (T, ECE, unseen miss before / after) and the few-shot scores."""
     d = report["detectors"]
+    cal = report["calibration"]
+    fs = report["fewshot"]
     return {"n_images": report["n_images"], "thresholds": report["thresholds"],
             "miss_unseen": {k: d[k]["miss"]["unseen"]["rate"] for k in DETECTORS},
             "miss_seen": {k: d[k]["miss"]["seen"]["rate"] for k in DETECTORS},
             "test_fpr": {k: d[k]["test_fpr"]["rate"] for k in DETECTORS},
             "mcnemar_p_A_vs_C_unseen": report["mcnemar_A_vs_C_unseen"]["p_value"],
+            "mcnemar_p_D_vs_E_unseen": report["mcnemar_D_vs_E"]["unseen"]["p_value"],
+            "calibration": {"temperature": cal["temperature"],
+                            "val_ece": {k: v["ece"] for k, v in cal["val"].items()},
+                            "test_ece": {k: v["ece"] for k, v in cal["test"].items()},
+                            "test_confident_n": {k: v["confident"]["n"] for k, v in cal["test"].items()},
+                            "miss_unseen": {k: v["miss"]["unseen"]["rate"] for k, v in cal["anomaly"].items()}},
+            "fewshot": None if fs is None else {who: {"macro_f1_new": fs[who]["macro_f1_new"],
+                                                      "recall_new": fs[who]["recall_new"]} for who in ("vlm", "probe")},
             "verdicts": {f"rule{v['rule']}": {"holds": v["holds"], "status": v["status"]}
                          for v in report["verdicts"]}}
 
 
+# ---------------------------------------------------------------- calibrate CLI on a finished run folder
+
+VAL_LOGPROBS = "val_classify_logprobs"  # artifact name of val_classify_logprobs.jsonl (stitch runs from Wave 6.5 on)
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def run_items(run_dir: Path, manifest: dict) -> tuple[list[dict] | None, list[dict]]:
+    """(val items or None, test items) of a verified stitch run, as ``calibration_report`` reads them.
+
+    Test: the classify rows of ``predictions.jsonl``. The file stores only letters, so each option list is rebuilt
+    with ``classify_options`` from the manifest's split seed and label lists (held-out types of a zero-shot run are
+    left out, as in the run); every row's letters and GT letter must match. Val: ``val_classify_logprobs.jsonl``
+    (it stores its options), or None when the run never wrote it (runs before Wave 6.5).
+    """
+    seed = manifest["config"]["split"]["seed"]
+    holdout = manifest["data"].get("holdout") or {}
+    held = set(holdout.get("held_out_defects", []))
+    excluded = held if holdout.get("train_k_shot") is None else set()
+    space: dict[str, set[str]] = defaultdict(set)
+    for labels in manifest["data"]["split_labels"].values():
+        for lab in labels:
+            if lab not in excluded:
+                cat, defect = lab.split("/", 1)
+                space[cat].add(defect)
+    space = {c: sorted(v) for c, v in space.items()}
+    test = []
+    for r in _read_jsonl(run_dir / manifest["artifacts"]["predictions"]["path"]):
+        if r["task"] != "classify":
+            continue
+        rid = r["sample_id"].rsplit("::", 1)[0]
+        cat, defect = r["label"].split("/", 1)
+        options = classify_options(rid, cat, space, seed)
+        if set(options) != set(r["letter_logprobs"]):
+            raise ValueError(f"{rid}: rebuilt options {sorted(options)} != stored letters {sorted(r['letter_logprobs'])}")
+        if r["answer"] is not None and options[r["answer"]] != defect:
+            raise ValueError(f"{rid}: rebuilt options put {defect!r} under another letter than {r['answer']!r}")
+        test.append({"sample_id": rid, "letter_logprobs": r["letter_logprobs"], "good_letter": good_letter(options),
+                     "answer": r["answer"], "is_anomalous": defect != "good", "unseen": r["label"] in held})
+    expected = manifest["counts"]["eval_classify"]["actual"]
+    if len(test) != expected:
+        raise AssertionError(f"{len(test)} classify rows in predictions.jsonl, manifest counts {expected}")
+    if VAL_LOGPROBS not in manifest["artifacts"]:
+        return None, test
+    val = [{"sample_id": r["sample_id"], "letter_logprobs": r["letter_logprobs"],
+            "good_letter": good_letter(r["options"]), "answer": r["answer"], "is_anomalous": r["is_anomalous"],
+            "unseen": r["label"] in held}
+           for r in _read_jsonl(run_dir / manifest["artifacts"][VAL_LOGPROBS]["path"])]
+    return val, test
+
+
+def calibrate_run(run_dir, settings_config) -> dict:
+    """``calibration_report`` of one finished stitch run folder (read-only; its manifest must verify).
+
+    The settings (``fpr_budget``, ``ci_level``, ``calibration``) are the run's own ``unseen_eval`` section when it
+    has one, otherwise the ``unseen_eval`` section of ``settings_config`` (a committed config file).
+    """
+    from src.config import Cfg, load_config
+    from src.utils.manifest import verify_manifest
+
+    run_dir = Path(run_dir)
+    manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    problems = verify_manifest(manifest, run_dir)
+    if problems:
+        raise ValueError(f"{run_dir}: manifest does not verify: {problems}")
+    if manifest["run_kind"] != "stitch":
+        raise ValueError(f"{run_dir}: calibrate needs a stitch run, got {manifest['run_kind']}")
+    if "unseen_eval" in manifest["config"]:
+        ucfg, source = Cfg(manifest["config"]["unseen_eval"]), "run config"
+    else:
+        path = Path(settings_config).resolve()
+        ucfg = load_config(path).unseen_eval
+        source = (path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path).as_posix()
+    val, test = run_items(run_dir, manifest)
+    rep = calibration_report(val, test, ucfg)
+    return {"run_name": manifest["run_name"], "run_dir": run_dir.as_posix(), "git": manifest["git"],
+            "config_sha256": manifest["config_sha256"], "settings_source": source,
+            "n_items": {"val": None if val is None else len(val), "test": len(test)}, **rep}
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SETTINGS = REPO_ROOT / "configs" / "unseen_dinov2_resampler_hires518_2stage.yaml"
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Wave 6 rule 5: combine the unseen reports of several seeds.")
+    ap = argparse.ArgumentParser(description="Wave 6 rule 5 over seeds; Wave 6.5 temperature calibration of a run.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("aggregate")
     a.add_argument("--reports", nargs="+", required=True, help="unseen_report.json of each seed")
     a.add_argument("--out", required=True)
+    c = sub.add_parser("calibrate")
+    c.add_argument("--run-dir", required=True, help="a finished stitch run folder (read-only)")
+    c.add_argument("--out", default=None, help="write the full report here (JSON)")
+    c.add_argument("--settings-config", default=str(DEFAULT_SETTINGS),
+                   help="config whose unseen_eval section is used when the run itself has none")
     args = ap.parse_args(argv)
+    if args.cmd == "calibrate":
+        result = calibrate_run(args.run_dir, args.settings_config)
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+        brief = {"run": result["run_name"], "status": result["status"], "temperature": result["temperature"],
+                 "test_ece": {k: v["ece"] for k, v in result["test"].items()},
+                 "test_confident": {k: [v["confident"]["n"], v["confident"]["accuracy"]] for k, v in result["test"].items()},
+                 "test_auroc_all": {k: v["auroc"]["all"] for k, v in result["anomaly"].items()}}
+        print(json.dumps(brief, ensure_ascii=False))
+        return 0
     reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.reports]
     result = {**aggregate(reports), "reports": [Path(p).as_posix() for p in args.reports]}
     Path(args.out).write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -21,8 +21,9 @@ stays fully frozen, present means every sub-field is required. With ``align``, L
 
 ``split.holdout_defects`` is the other optional field (Wave 6, ``docs/wave6_unseen_protocol.md``): absent or null
 keeps the plain group split; a block removes one defect type per category from train/val
-(``split_guard.holdout_defect_split``) and then requires the ``unseen_eval`` section, which configures the four
-detectors of ``src/engine/unseen_eval.py``.
+(``split_guard.holdout_defect_split``) and then requires the ``unseen_eval`` section, which configures the
+detectors and the temperature calibration of ``src/engine/unseen_eval.py``. Its optional ``train_k_shot`` (Wave 6.5)
+moves k source-image groups of every held-out type into train for the few-shot onboarding run.
 """
 from __future__ import annotations
 
@@ -95,6 +96,9 @@ HOLDOUT = {  # Wave 6: defect types seen only in test
     "min_defects_in_category": F("int", nullable=True),  # one_per_category only (the protocol uses 3)
     "explicit": F("list", item="str", nullable=True, min_len=1),  # explicit only: "category/defect" labels
     "logical_labels": F("list", item="str"),             # logical anomalies (structural = every other defect)
+    # Wave 6.5 few-shot onboarding: k source-image groups of each held-out type go to train (none to val), the rest
+    # stays in test; absent or null = the Wave 6 zero-shot split
+    "train_k_shot": F("int", nullable=True, optional=True),
 }
 SPLIT = {
     "group_key": F("str", choices=("source_image",)),
@@ -259,6 +263,12 @@ UNSEEN_EVAL = {  # Wave 6 detectors, statistics and explanation checks (src/engi
     "explain_on": F("str", choices=("vlm", "knn", "cascade")),  # whose catches the caption checks look at
     "grid_words": F("section", schema={d: F("list", item="str", min_len=1) for d in GRID_DIRECTIONS}),
     "knn_batch_size": F("int"),
+    "calibration": F("section", schema={     # Wave 6.5: one temperature fitted on val classify log-probs
+        "t_min": F("float"),                 # search range of T (> 0)
+        "t_max": F("float"),
+        "ece_bins": F("int"),                # equal-width confidence bins of the expected calibration error
+        "confident_p": F("float"),           # "high-confidence" prediction: max option probability >= confident_p
+    }),
 }
 NATIVE_VLM = {
     "model_id": F("str"),
@@ -574,6 +584,12 @@ def _holdout_checks(c: dict) -> None:
             raise ConfigError("mode=explicit needs explicit: a list of category/defect labels")
         if h["seed"] is not None or h["min_defects_in_category"] is not None:
             raise ConfigError("mode=explicit needs split.holdout_defects.seed and min_defects_in_category null")
+    k = h.get("train_k_shot")
+    if k is not None:
+        if k < 1:
+            raise ConfigError("split.holdout_defects.train_k_shot must be >= 1 or null (null = zero-shot)")
+        if c["split"]["k_shot"] is not None:
+            raise ConfigError("split.holdout_defects.train_k_shot and split.k_shot cannot both be set")
     for lab in (h["explicit"] or []) + h["logical_labels"]:
         if not _LABEL.fullmatch(lab) or lab.endswith("/good"):
             raise ConfigError(f"split.holdout_defects: {lab!r} is not a category/defect label of a defect type")
@@ -586,6 +602,11 @@ def _holdout_checks(c: dict) -> None:
         raise ConfigError("unseen_eval.cascade_miss_ratio must be in (0, 1]")
     if u["cascade_max_fpr_increase"] < 0 or u["knn_batch_size"] < 1:
         raise ConfigError("unseen_eval.cascade_max_fpr_increase must be >= 0 and knn_batch_size >= 1")
+    cal = u["calibration"]
+    if not 0 < cal["t_min"] < 1 < cal["t_max"]:
+        raise ConfigError("unseen_eval.calibration needs 0 < t_min < 1 < t_max (T = 1 is the uncalibrated model)")
+    if cal["ece_bins"] < 1 or not 0 < cal["confident_p"] < 1:
+        raise ConfigError("unseen_eval.calibration needs ece_bins >= 1 and confident_p in (0, 1)")
     owner: dict[str, str] = {}
     for direction, wordlist in u["grid_words"].items():
         for w in wordlist:

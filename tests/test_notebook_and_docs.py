@@ -57,11 +57,24 @@ def test_notebook_has_the_wave6_switch_and_preflight():
     assert "src.engine.unseen_eval" in text and "aggregate" in text
 
 
+def test_notebook_has_the_wave6_5_switch_and_preflight():
+    _, codes = code_cells()
+    text = "\n".join(codes)
+    assert "RUN_WAVE6_5 = False" in text
+    preflight = next(c for c in codes if c.startswith("PREFLIGHT = []"))
+    run_cell = next(c for c in codes if c.startswith("SESSION ="))
+    for name in ("unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml",
+                 "fewshot3_dinov2_resampler_hires518_2stage_lora.yaml"):
+        assert f"configs/{name}" in preflight and f"configs/{name}" in run_cell
+    assert "*HELD_OUT_CONFIGS" in run_cell  # the seed 1 / 2 sessions repeat Wave 6.5 too
+    assert "rep['calibration']" in text and "rep['fewshot']" in text
+
+
 CN = r"[\u4e00-\u9fff]"
 
 
 DOCS = ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
-        "docs/wave6_unseen_protocol.md", "README.md"]
+        "docs/wave6_unseen_protocol.md", "docs/tsmc_vlm_debate_report.md", "README.md"]
 
 
 @pytest.mark.parametrize("doc", DOCS)

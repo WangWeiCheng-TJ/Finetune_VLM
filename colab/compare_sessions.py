@@ -101,8 +101,10 @@ def _softmax(logprobs: dict[str, float]) -> dict[str, float]:
 
 def label_space_from_manifest(m: dict) -> dict[str, list[str]]:
     """category -> sorted defect names, from the labels the manifest lists for train / val / test (the held-out
-    types of a Wave 6 run are left out: they were never classify options)."""
-    held = set((m["data"].get("holdout") or {}).get("held_out_defects", []))
+    types of a zero-shot Wave 6 run are left out: they were never classify options; a ``train_k_shot`` run keeps
+    them)."""
+    holdout = m["data"].get("holdout") or {}
+    held = set(holdout.get("held_out_defects", [])) if holdout.get("train_k_shot") is None else set()
     space: dict[str, set[str]] = {}
     for labels in m["data"]["split_labels"].values():
         for lab in labels:

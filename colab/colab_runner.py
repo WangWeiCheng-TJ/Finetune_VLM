@@ -20,7 +20,9 @@ a whole run). The exit code is 1 if any run was skipped.
 as the local mirror and appends ``configs/overlays/toy_tiny.yaml`` (tiny random models, CPU-sized),
 so the bundle, the subprocess wiring and the manifests are checked in about a minute before any
 model or dataset download. A Wave 6 config (``split.holdout_defects``) also gets
-``configs/overlays/toy_unseen.yaml``: the fixture has only 2 defect types per category.
+``configs/overlays/toy_unseen.yaml`` (the fixture has only 2 defect types per category), or
+``configs/overlays/toy_unseen_explicit.yaml`` when it names its held-out types (``mode: explicit``, whose labels
+the fixture does not have).
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ from pathlib import Path
 LOG_TAIL_CHARS = 3000
 TOY_OVERLAY = "configs/overlays/toy_tiny.yaml"
 TOY_UNSEEN_OVERLAY = "configs/overlays/toy_unseen.yaml"
+TOY_UNSEEN_EXPLICIT_OVERLAY = "configs/overlays/toy_unseen_explicit.yaml"
 
 
 def _now_iso() -> str:
@@ -66,15 +69,18 @@ def sha256_file(path: Path) -> str:
 
 
 def overlays_for(code_dir: Path, cfg_rel: str, overlays: list[str], toy: bool) -> list[str]:
-    """Overlays of one config: the session overlays, plus ``toy_unseen.yaml`` for a held-out-defect config in
-    ``--toy`` mode (other configs have no ``split.holdout_defects`` field for it to set)."""
+    """Overlays of one config: the session overlays, plus ``toy_unseen.yaml`` (``toy_unseen_explicit.yaml`` for
+    ``mode: explicit``) for a held-out-defect config in ``--toy`` mode (other configs have no
+    ``split.holdout_defects`` field for it to set)."""
     import yaml
 
     if not toy:
         return list(overlays)
     raw = yaml.safe_load((code_dir / cfg_rel).read_text(encoding="utf-8"))
     held_out = isinstance(raw, dict) and (raw.get("split") or {}).get("holdout_defects")
-    return list(overlays) + ([TOY_UNSEEN_OVERLAY] if held_out else [])
+    if not held_out:
+        return list(overlays)
+    return list(overlays) + [TOY_UNSEEN_EXPLICIT_OVERLAY if held_out["mode"] == "explicit" else TOY_UNSEEN_OVERLAY]
 
 
 def verify_bundle(code_dir: Path) -> dict:

@@ -5,7 +5,8 @@ SHA256 are merged with union-find, so the same physical image (and all of its QA
 land in two splits. Groups are allocated per label so every label appears in train, val and test.
 
 ``holdout_defect_split`` (Wave 6) first removes held-out defect types: every image of such a type goes to test
-only, the remaining (seen) images go through the same stratified group split.
+only, the remaining (seen) images go through the same stratified group split. With ``train_k_shot = k`` (Wave 6.5
+few-shot onboarding) k merged groups of each held-out type go to train instead, none to val, the rest to test.
 """
 from __future__ import annotations
 
@@ -112,6 +113,24 @@ def choose_holdout(space: dict[str, list[str]], holdout: dict) -> list[str]:
     return sorted(picks)
 
 
+def fewshot_groups(unseen: list[dict], gid: dict[str, str], k: int, seed: int) -> dict[str, list[str]]:
+    """held-out label -> the k merged groups it sends to train, ``random.Random(f"{seed}:fewshot:{label}")``.
+
+    Each label needs at least k + 1 groups, so it keeps at least one group in test.
+    """
+    by_label: dict[str, set[str]] = defaultdict(set)
+    for r in unseen:
+        by_label[r["label"]].add(gid[r["sample_id"]])
+    picks = {}
+    for lab in sorted(by_label):
+        groups = sorted(by_label[lab])
+        if len(groups) < k + 1:
+            raise ValueError(f"held-out label {lab!r} has {len(groups)} group(s); train_k_shot={k} needs >= {k + 1} "
+                             "(k for train, at least one for test)")
+        picks[lab] = sorted(random.Random(f"{seed}:fewshot:{lab}").sample(groups, k))
+    return picks
+
+
 def holdout_defect_split(records: list[dict], ratios: dict, seed: int,
                          holdout: dict) -> tuple[dict[str, list[dict]], dict]:
     """Held-out defect types only in test; the seen images get the stratified ``group_split``.
@@ -119,6 +138,8 @@ def holdout_defect_split(records: list[dict], ratios: dict, seed: int,
     Returns the splits and the accounting record for ``run_manifest.json``: the held-out list, the logical labels
     and, per count, ``{expected, actual}``. Raises if a merged group (same source image id or same image hash)
     spans a seen and a held-out record, if a held-out image reaches train or val, or if any count disagrees.
+    ``holdout["train_k_shot"] = k`` (optional, Wave 6.5): ``fewshot_groups`` sends k groups of every held-out type to
+    train; val still gets none, and the train count must equal the images of exactly those groups.
     """
     space: dict[str, set[str]] = defaultdict(set)
     for r in records:
@@ -132,26 +153,39 @@ def holdout_defect_split(records: list[dict], ratios: dict, seed: int,
             raise ValueError(f"merged group {gid[r['sample_id']]} spans seen and held-out records")
     seen = [r for r in records if r["label"] not in held]
     unseen = [r for r in records if r["label"] in held]
+    k = holdout.get("train_k_shot")
+    shots = fewshot_groups(unseen, gid, k, seed) if k is not None else {}
+    shot_groups = {g for gs in shots.values() for g in gs}
     splits = group_split(seen, ratios, seed)
     for r in unseen:
         r["merged_group"] = gid[r["sample_id"]]
-    splits["test"] = sorted(splits["test"] + unseen, key=lambda r: r["sample_id"])
-    leaked = [r["sample_id"] for s in ("train", "val") for r in splits[s] if r["label"] in held]
-    if leaked:  # second, independent check after the split (the first one is the seen/unseen partition above)
+    to_train = [r for r in unseen if r["merged_group"] in shot_groups]
+    splits["train"] = sorted(splits["train"] + to_train, key=lambda r: r["sample_id"])
+    splits["test"] = sorted(splits["test"] + [r for r in unseen if r["merged_group"] not in shot_groups],
+                            key=lambda r: r["sample_id"])
+    # second, independent check after the split (the first one is the seen/unseen partition above)
+    leaked = [r["sample_id"] for r in splits["val"] if r["label"] in held]
+    leaked += [r["sample_id"] for r in splits["train"] if r["label"] in held and r["merged_group"] not in shot_groups]
+    if leaked:
         raise AssertionError(f"held-out defect images in train/val: {leaked[:5]}")
+    for lab, gs in shots.items():  # exactly k groups of each held-out type in train
+        got = sorted({r["merged_group"] for r in splits["train"] if r["label"] == lab})
+        if got != gs:
+            raise AssertionError(f"{lab}: train holds groups {got}, few-shot draw was {gs}")
     assert_no_leakage(splits)
 
     def n_unseen(split):
         return sum(r["label"] in held for r in splits[split])
 
     test_seen = len(splits["test"]) - n_unseen("test")
+    train_seen = len(splits["train"]) - n_unseen("train")
     counts = {
         "records": {"expected": len(records), "actual": sum(len(splits[s]) for s in SPLITS)},
-        "seen_records": {"expected": len(seen), "actual": len(splits["train"]) + len(splits["val"]) + test_seen},
-        "train_unseen": {"expected": 0, "actual": n_unseen("train")},
+        "seen_records": {"expected": len(seen), "actual": train_seen + len(splits["val"]) + test_seen},
+        "train_unseen": {"expected": len(to_train), "actual": n_unseen("train")},
         "val_unseen": {"expected": 0, "actual": n_unseen("val")},
-        "test_unseen": {"expected": len(unseen), "actual": n_unseen("test")},
-        "test_seen": {"expected": len(seen) - len(splits["train"]) - len(splits["val"]), "actual": test_seen},
+        "test_unseen": {"expected": len(unseen) - len(to_train), "actual": n_unseen("test")},
+        "test_seen": {"expected": len(seen) - train_seen - len(splits["val"]), "actual": test_seen},
     }
     bad = {k: c for k, c in counts.items() if c["expected"] != c["actual"]}
     if bad:
@@ -163,6 +197,8 @@ def holdout_defect_split(records: list[dict], ratios: dict, seed: int,
             "logical_labels": logical, "logical_held_out": sorted(held & set(logical)),
             "logical_labels_absent_from_data": [lab for lab in logical if lab not in labels],
             "unseen_per_label": {lab: sum(r["label"] == lab for r in unseen) for lab in sorted(held)},
+            "train_k_shot": k, "fewshot_train_groups": shots,
+            "train_unseen_per_label": {lab: sum(r["label"] == lab for r in to_train) for lab in sorted(held)},
             "counts": counts}
     return splits, info
 

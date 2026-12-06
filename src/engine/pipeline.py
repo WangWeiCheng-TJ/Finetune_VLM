@@ -20,6 +20,11 @@ Every run with a frozen-feature probe (stitch and linear_probe) writes ``probe_p
 per eval image with the probe's predicted label, for ``colab/compare_sessions.py``.
 A Wave 6 run (``split.holdout_defects``) records the held-out split under ``data.holdout`` (counts asserted) and adds
 ``unseen_report.json`` and ``unseen_predictions.jsonl`` from ``src/engine/unseen_eval.py``.
+Every stitch run with the classify task also writes ``val_classify_logprobs.jsonl`` (Wave 6.5): the option log-probs,
+options and answer of each val classify question, the only input of the temperature calibration
+(``unseen_eval.calibrate_temperature``; a Wave 6 run fits it in-run, any run can be calibrated later with
+``python -m src.engine.unseen_eval calibrate --run-dir``). With ``split.holdout_defects.train_k_shot`` (few-shot
+onboarding) the held-out types have k training groups, so they are ordinary classify options and Stage 1 classes.
 """
 from __future__ import annotations
 
@@ -224,12 +229,14 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
 
     Order matters: all sequences are length-checked before training; diagnostics and the probe use the
     trained projector and the same frozen tower; every count goes through ``manifest.record_count``.
-    ``holdout`` (Wave 6): the record of ``holdout_defect_split``. The held-out labels are left out of the classify
-    options and of the Stage 1 class head, and the unseen-defect evaluation runs after the probe.
+    ``holdout`` (Wave 6): the record of ``holdout_defect_split``. In a zero-shot run the held-out labels are left
+    out of the classify options and of the Stage 1 class head; a ``train_k_shot`` run trains on k groups of each, so
+    they stay in both. The unseen-defect evaluation runs after the probe.
     """
     model, tokenizer, info = build_stitched_vlm(cfg, device)
     manifest.set("models", info)
-    held = frozenset(holdout["held_out_defects"]) if holdout is not None else frozenset()
+    zero_shot = holdout is not None and holdout["train_k_shot"] is None
+    held = frozenset(holdout["held_out_defects"]) if zero_shot else frozenset()  # labels no option may name
     seen_records = [r for r in records if r["label"] not in held]  # label metadata of the seen types
     space = label_space(records, exclude=held)
     samples = {s: build_task_samples(splits[s], list(cfg.data.tasks), list(cfg.data.mcq_types), cfg.prompt, space,
@@ -301,6 +308,16 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
         manifest.record_count(f"eval_{task}", sum(s["task"] == task for s in eval_samples), n)
     _write_jsonl(out_dir / "predictions.jsonl", preds)
     manifest.add_artifact("predictions", out_dir / "predictions.jsonl", out_dir)
+    val_letters = None
+    if "classify" in cfg.data.tasks:  # val option log-probs: the only data a temperature may be fitted on
+        val_cls = [s for s in samples["val"] if s["task"] == "classify"]
+        val_letters = scorer.letter_scores(val_cls)
+        manifest.record_count("val_classify_logprobs", len(val_cls), len(val_letters))
+        _write_jsonl(out_dir / "val_classify_logprobs.jsonl",
+                     [{"sample_id": s["record_id"], "label": s["label"], "is_anomalous": s["is_anomalous"],
+                       "options": s["options"], "answer": s["answer"], "letter_logprobs": val_letters[s["sample_id"]]}
+                      for s in val_cls])
+        manifest.add_artifact("val_classify_logprobs", out_dir / "val_classify_logprobs.jsonl", out_dir)
 
     d = cfg.diagnostics
     # a held-out image's classify sample has no reference answer, so it has no NLL to swap (Wave 6 only)
@@ -334,7 +351,8 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
                                                                      "best_val_nll")},
                    "probe": {k: v for k, v in probe.items() if k not in PROBE_NOT_IN_METRICS}}
     if holdout is not None:  # Wave 6: four detectors locked on val normals, explanation checks, reading rules
-        unseen, rows = run_unseen_eval(cfg, model, scorer, samples, preds, probe, splits, holdout, image_root, device)
+        unseen, rows = run_unseen_eval(cfg, model, samples, preds, val_letters, probe, splits, holdout, image_root,
+                                       device)
         for split in ("val", "test"):
             manifest.record_count(f"unseen_eval_{split}_images", len(splits[split]),
                                   sum(r["split"] == split for r in rows))
