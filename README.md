@@ -5,7 +5,7 @@
 - 文獻與動機：`docs/literature_review.md`
 - 1頁規格(含最簡Baseline、反面證據、Kill Shot)：`docs/research_brief.md`
 - 架構、Tensor shape契約與判讀規則：`.staging/design_brief.md`
-- Wave 3全量10組結果、三個發現與Wave 4兩階段對齊的設計動機：`docs/wave3_results_analysis.md`
+- Wave 3全量10組結果、三個發現、Wave 4兩階段對齊與Wave 5 LLM-LoRA消融的設計動機：`docs/wave3_results_analysis.md`
 
 ## 1. 本地跑測試
 
@@ -14,7 +14,7 @@ $env:KMP_DUPLICATE_LIB_OK="TRUE"
 D:\Program\envs\pytorch\python.exe -m pytest tests/ -v
 ```
 
-全部在CPU上用tiny random模型與合成MMAD fixture跑完，約1分鐘，不下載任何權重。任何warning都算失敗(`pytest.ini`)。
+全部在CPU上用tiny random模型與合成MMAD fixture跑完，約9分鐘，不下載任何權重。任何warning都算失敗(`pytest.ini`)。
 
 ## 2. 打包上傳
 
@@ -35,10 +35,10 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 4. 下載MMAD的DS-MVTec(釘HF commit、比對SHA256)快取到`MyDrive/finetune_vlm/data`，再複製到本機SSD。
 5. 依序跑linear probe上界、主實驗、1層Linear消融、permuted sanity，每組一個subprocess。
 6. 顯示`session_summary.md`與各run的批次異常摘要。
-7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。
+7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。接著跑`colab/compare_sessions.py`寫出`<session>/comparison/`。
 8. 整個session(含圖)壓成`runs/<session>.zip`存回Drive。
 
-`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)。
+`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑2組LLM-LoRA。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
 
 ## 4. 拉回與報告
 
@@ -51,6 +51,24 @@ D:\Program\envs\pytorch\python.exe colab/pull_from_colab.py --src "G:/My Drive/f
 ```powershell
 D:\Program\envs\pytorch\python.exe colab/plot_diagnostics.py session --session-dir results/<session>
 ```
+
+## 5. 跨session比較與錯誤案例
+
+```powershell
+D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/20261201-071440-full results/<wave5_session> --out-dir results/comparison
+```
+
+只讀`completed`且通過`verify_manifest`的run，其餘列在排除清單並附原因。輸出：
+
+| 檔案 | 內容 |
+| :--- | :--- |
+| `combined_leaderboard.md` | 跨session總排行(依分類Macro-F1)：接法、視覺token數、分類F1/Acc、異常判定Acc、MCQ Acc、BLEU-4、ROUGE-L、norm比、跨圖cosine、swap ΔNLL、verdict |
+| `per_category_f1_heatmap.png` | 15個MVTec類別 × 各run的分類Macro-F1，欄標每類test張數N；有`probe_predictions.jsonl`的run另加probe列 |
+| `macro_f1_vs_swap_dnll.png` | 橫軸diff-label swap ΔNLL、縱軸分類Macro-F1，每個stitch run一點 |
+| `error_cases.md` | (a)對照組答對、主實驗(`--main-run`，預設`stitch_dinov2_mlp_qwen`)答錯的樣本，附GT label、GT caption與兩者輸出；(b)最強stitch模型答錯、DINOv2 probe答對的Top-10 |
+| `comparison_report.json` | 以上所有數字、排除的run與notice |
+
+`predictions.jsonl`的分類題只存選項字母，工具用run的split seed重建選項順序換回label，並核對每題GT字母與整體Macro-F1都和紀錄一致。Wave 5之前的session沒有逐張probe預測，(b)會明寫「未記錄」，改列最強模型最有把握的錯誤。
 
 ## Config與overlay
 
@@ -69,11 +87,14 @@ D:\Program\envs\pytorch\python.exe colab/plot_diagnostics.py session --session-d
 | `configs/stitch_dinov2_resampler_2stage.yaml` | Wave 4：Resampler + 兩階段對齊(`align` section)，其餘與`stitch_dinov2_resampler.yaml`相同 |
 | `configs/stitch_dinov2_resampler_hires518_2stage.yaml` | Wave 4：518px(37×37個patch) → 64-token Resampler + 兩階段對齊 |
 | `configs/stitch_dual_siglip_dinov2_resampler_2stage.yaml` | Wave 4：SigLIP + DINOv2沿channel串接成`[B, 256, 1536]` → 64-token Resampler + 兩階段對齊 |
+| `configs/stitch_dinov2_resampler_lora.yaml` | Wave 5：Resampler + LLM-LoRA(`q_proj`/`v_proj`，r=8、alpha=16、LR 1e-4)，其餘與`stitch_dinov2_resampler.yaml`相同 |
+| `configs/stitch_dinov2_resampler_2stage_lora.yaml` | Wave 5：兩階段Resampler + LLM-LoRA，Stage 1只訓Resampler，Stage 2才一起訓LoRA |
 | `configs/overlays/*.yaml` | 計畫中的變體(`quick_subset`、`bf16`、`toy_tiny`)；run名稱帶overlay後綴，改動列進`deviations` |
 
 ## 規則
 
 - 影響結果的參數全在`configs/*.yaml`，`src/config.py`不補預設值，缺欄位、多欄位、型別錯都直接報錯。
 - 只有`projector.*`可訓練；DINOv2與LLM的每個tensor在訓練前後做SHA256比對，任一位元改變就讓run失敗。
+- LLM-LoRA run(`llm.lora`，選用欄位，出現時5個子欄位都必填)：`src/models/lora.py`只包`target_modules`列出的`nn.Linear`，名字對不到任何層就報錯。`lora_B`初始為0，step 0與凍結LLM輸出完全相同；可訓練的只有`projector.*`與`lora_A`/`lora_B`，兩個參數組各用`train.lr`與`llm.lora.lr`。凍結稽核排除LoRA矩陣、保留所有base LLM權重；LoRA另存`lora.pt`並列入manifest artifact。搭配`align`時Stage 1的LoRA凍結且不進optimizer，結束時SHA256必須沒變。
 - 兩階段run(`align` section)：Stage 1只跑凍結視覺塔與Projector(LLM decoder被hook擋住，一旦呼叫就報錯)，用caption在凍結詞表上的平均embedding做InfoNCE、加一個只在Stage 1存在的86類分類頭；Stage 2從Stage 1的Projector接著跑原本的LM loss，另加`align.stage2`的防坍縮項。凍結稽核從Stage 1開始前比到Stage 2結束後，`verify_manifest`會檢查這個範圍與3個Stage 1 artifact。
 - 卡住的run整個跳過並在`colab_session.json`記原因；不在run內跳樣本，也不用try/except吞錯。實際處理樣本數與預期不符就assert失敗。

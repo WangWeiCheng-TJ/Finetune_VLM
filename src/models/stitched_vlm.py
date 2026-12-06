@@ -13,6 +13,10 @@ The projector may also be a ``cross_attn_resampler`` (64 tokens per image). A du
 second frozen tower (SigLIP / CLIP, ``vision_semantic``, fed from ``pixel_values_semantic``) and the
 projector becomes a ``DualEncoderFusion`` over both token sets (``src/models/dual_vision.py``).
 
+An LLM-LoRA config (``llm.lora``) wraps the named linear layers of the frozen LLM (e.g. ``q_proj`` / ``v_proj``)
+in ``LoRALinear`` (``src/models/lora.py``): the base weights stay frozen and audited, only the float32
+``lora_A`` / ``lora_B`` matrices train next to the projector.
+
 Two backends: ``hf`` loads public checkpoints by id; ``tiny_random`` builds the same HF classes
 (``Dinov2WithRegistersModel`` / ``Dinov2Model``, ``SiglipVisionModel`` / ``CLIPVisionModel`` and
 ``Qwen2ForCausalLM``) from tiny configs with a character-level ``ToyTokenizer`` (``build_tiny_vision`` /
@@ -28,6 +32,7 @@ from src.config import Cfg
 from src.data.defect_dataset import IGNORE_INDEX, IMAGE_TOKEN_ID
 from src.models.dual_vision import build_fusion, build_semantic_tower
 from src.models.freeze_guard import assert_frozen, assert_trainable_exact, freeze
+from src.models.lora import LoRALinear, inject_lora, is_lora_param
 from src.models.projector import build_projector, embedding_rms
 
 DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
@@ -107,11 +112,34 @@ class StitchedVLM(nn.Module):
         parts["llm"] = self.llm
         return parts
 
+    @property
+    def lora_modules(self) -> list[LoRALinear]:
+        """The ``LoRALinear`` wrappers inside the LLM (empty unless ``llm.lora`` is configured)."""
+        return [m for m in self.llm.modules() if isinstance(m, LoRALinear)]
+
+    @property
+    def has_lora(self) -> bool:
+        return bool(self.lora_modules)
+
+    def lora_parameters(self) -> list[nn.Parameter]:
+        """Every ``lora_A`` / ``lora_B`` parameter of the LLM, in ``named_parameters`` order."""
+        return [p for n, p in self.llm.named_parameters() if is_lora_param(n)]
+
+    def set_lora_trainable(self, flag: bool) -> None:
+        """Switch requires_grad of all LoRA matrices (off during Stage 1 of a two-stage run)."""
+        if not self.has_lora:
+            raise ValueError("the model has no LoRA modules")
+        for p in self.lora_parameters():
+            p.requires_grad_(flag)
+
     def train(self, mode: bool = True):
-        """Only the projector ever switches to train mode; every frozen part stays in eval (no dropout)."""
+        """Only the projector (and the LoRA dropout, if any) switches to train mode; every frozen part stays in
+        eval, so the frozen LLM's own dropout stays off."""
         super().train(mode)
         for part in self.frozen_parts().values():
             part.eval()
+        for m in self.lora_modules:
+            m.dropout.train(mode)
         return self
 
     @torch.no_grad()
@@ -354,7 +382,8 @@ def build_vision_tower(cfg: Cfg, device: str, attn_implementation: str | None = 
 
 
 def build_stitched_vlm(cfg: Cfg, device: str):
-    """Returns ``(model, tokenizer, info)`` with every frozen part frozen and only ``projector.*`` trainable.
+    """Returns ``(model, tokenizer, info)`` with every frozen part frozen and only ``projector.*`` trainable
+    (plus the LLM's ``lora_A`` / ``lora_B`` when ``llm.lora`` is configured).
 
     Dual-encoder configs (``fusion`` present) also build the semantic tower and a ``DualEncoderFusion``
     whose grids come from the two image sizes / patch sizes: DINOv2 (image_size / patch) / patch_pool per
@@ -386,14 +415,26 @@ def build_stitched_vlm(cfg: Cfg, device: str):
         target_rms = embedding_rms(llm.get_input_embeddings().weight)
         projector.calibrate(target_rms)
     freeze(llm)
+    lora = cfg.llm.lora if "lora" in cfg.llm else None
+    lora_modules = []
+    if lora is not None:  # after freeze(): only the new lora_A / lora_B require grad
+        torch.manual_seed(cfg.run.seed + 2)  # lora_A init depends on run.seed only (lora_B starts at zero)
+        lora_modules = inject_lora(llm, list(lora.target_modules), lora.rank, lora.alpha, lora.dropout)
     if not cfg.llm.load_in_4bit:
         llm.to(device)
     projector.to(device=device, dtype=torch.float32)
     model = StitchedVLM(tower, projector, llm, n_visual, semantic)
-    assert_frozen(llm, "llm")
-    assert_trainable_exact(model, "projector.")
+    if lora is None:
+        assert_frozen(llm, "llm")
+    elif sorted(n for n, p in llm.named_parameters() if p.requires_grad) != sorted(
+            n for n, _ in llm.named_parameters() if is_lora_param(n)):
+        raise AssertionError("after LoRA injection the LLM must train exactly its lora_A / lora_B matrices")
+    assert_trainable_exact(model, "projector.", lora=lora is not None)
     info = {"vision": vinfo, "llm": linfo, "n_visual_tokens": n_visual,
             "projector_params": sum(p.numel() for p in projector.parameters()), "projector_target_rms": target_rms}
+    if lora is not None:
+        info["lora"] = {**lora.to_dict(), "modules": lora_modules, "n_modules": len(lora_modules),
+                        "params": sum(p.numel() for p in model.lora_parameters())}
     if semantic is not None:
         info["vision_semantic"] = sinfo
         info["fusion"] = {"kind": cfg.fusion.kind, "semantic_grid": list(projector.sem_grid),

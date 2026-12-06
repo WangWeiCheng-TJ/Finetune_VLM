@@ -1,9 +1,9 @@
 """Run self-accounting (``run_manifest.json``).
 
 A manifest records what a run actually used and processed: the full config, model ids and
-revisions, git commit, artifact SHA256s, the freeze audit of the frozen backbones, expected vs.
-actual sample counts and every deviation from the original config. Count mismatches raise
-immediately instead of being written down as a warning.
+revisions, git commit, artifact SHA256s (incl. ``lora.pt`` of an LLM-LoRA run), the freeze audit of the
+frozen backbones, expected vs. actual sample counts and every deviation from the original config.
+Count mismatches raise immediately instead of being written down as a warning.
 """
 from __future__ import annotations
 
@@ -148,4 +148,12 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
                            if a not in manifest["artifacts"]]
             if missing_art:
                 problems.append(f"two-stage run without Stage 1 artifacts {missing_art}")
+        if "lora" in manifest["config"].get("llm", {}):  # LLM-LoRA run: weights file and LoRA audit record
+            if "lora" not in manifest["artifacts"]:
+                problems.append("LLM-LoRA run without the 'lora' artifact (lora.pt)")
+            rec = audit.get("lora") if audit else None
+            if not rec or not rec.get("excluded_from_frozen_digests") or not rec.get("n_tensors"):
+                problems.append("LLM-LoRA run without a freeze_audit.lora record")
+            elif "align" in manifest["config"] and rec.get("stage1_unchanged") is not True:
+                problems.append("two-stage LLM-LoRA run without proof that Stage 1 left LoRA unchanged")
     return problems

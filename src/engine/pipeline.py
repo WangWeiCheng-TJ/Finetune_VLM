@@ -13,6 +13,11 @@ trained weights), ``predictions.jsonl``, ``train_steps.jsonl`` (per optimizer st
 ``diagnostics_arrays.npz`` (per-image norms / cosines and per-sample swap ΔNLL), ``batch_summary``.
 A two-stage run (``align`` section) adds ``stage1_steps.jsonl``, ``stage1_projector.pt`` and
 ``stage1_cls_head.pt``; its ``freeze_audit`` spans Stage 1 start to Stage 2 end.
+An LLM-LoRA run (``llm.lora``) adds ``lora.pt`` (only the ``lora_A`` / ``lora_B`` tensors) and
+``freeze_audit.lora``: the LoRA matrices are left out of the frozen-part digests, Stage 1 of a two-stage run
+must leave them bit-identical (they are frozen there), and the record counts the tensors training changed.
+Every run with a frozen-feature probe (stitch and linear_probe) writes ``probe_predictions.jsonl``: one row
+per eval image with the probe's predicted label, for ``colab/compare_sessions.py``.
 """
 from __future__ import annotations
 
@@ -41,7 +46,9 @@ from src.engine.evaluator import (NativeVLMScorer, StitchedScorer, caption_metri
 from src.engine.stage1_align import Stage2Aux, build_targets, train_stage1
 from src.engine.trainer import save_projector, train_projector
 from src.models.dinov2_probe import extract_features, knn_captions, run_probe
-from src.models.freeze_guard import assert_trainable_exact, freeze_audit, frozen_digests
+from src.models.freeze_guard import (assert_trainable_exact, changed_tensors, freeze_audit, frozen_digests,
+                                     tensor_fingerprints)
+from src.models.lora import is_lora_param, save_lora
 from src.models.stitched_vlm import build_stitched_vlm, build_vision_tower
 from src.utils.manifest import RunManifest, git_info, sha256_file
 
@@ -96,10 +103,12 @@ def make_splits(cfg: Cfg, records: list[dict]) -> dict[str, list[dict]]:
 
 
 def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str, manifest: RunManifest,
-                   semantic=None) -> dict:
+                   semantic=None, out_dir: Path | None = None) -> dict:
     """Frozen-feature linear probe + kNN caption retrieval on train/val/eval records (counts asserted).
 
-    ``semantic`` (dual-encoder runs): the SigLIP / CLIP tower, whose pooled features are appended."""
+    ``semantic`` (dual-encoder runs): the SigLIP / CLIP tower, whose pooled features are appended.
+    ``out_dir``: also write ``probe_predictions.jsonl`` (record ``sample_id``, true and predicted label per eval
+    image) and list it as an artifact."""
     eval_split = cfg.eval.split if "eval" in cfg else "test"
     semantic_view = cfg.vision_semantic if semantic is not None else None
     feats = {}
@@ -118,11 +127,21 @@ def probe_features(tower, cfg: Cfg, splits: dict, image_root: Path, device: str,
     probe["knn_caption_baseline"] = {"n_samples": len(refs), "split": eval_split,
                                      **caption_metrics(retrieved, refs, cfg.eval.keywords if "eval" in cfg else None)}
     probe["towers"] = ["vision"] + (["vision_semantic"] if semantic is not None else [])
+    if out_dir is not None:
+        rows = [{"sample_id": r["sample_id"], "label": r["label"], "predicted": pred}
+                for r, pred in zip(feats[eval_split][1], probe["test_predictions"], strict=True)]
+        _write_jsonl(out_dir / "probe_predictions.jsonl", rows)
+        manifest.add_artifact("probe_predictions", out_dir / "probe_predictions.jsonl", out_dir)
     return probe
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def lora_digests(model) -> dict[str, str]:
+    """Per-tensor SHA256 of the LLM's LoRA matrices (empty for a model without LoRA)."""
+    return {n: d for n, d in tensor_fingerprints(model.llm).items() if is_lora_param(n)}
 
 
 def run_stage1(cfg: Cfg, model, tokenizer, splits, records, image_root: Path, out_dir: Path, manifest: RunManifest,
@@ -134,6 +153,9 @@ def run_stage1(cfg: Cfg, model, tokenizer, splits, records, image_root: Path, ou
     auxiliary loss (None when every ``align.stage2`` weight is 0) and the record for ``metrics.stage1``.
     """
     digests_start = frozen_digests(model.frozen_parts())
+    lora_start = lora_digests(model)
+    if model.has_lora:  # Stage 1 trains the projector only: LoRA stays frozen and out of the optimizer
+        model.set_lora_trainable(False)
     s1 = cfg.align.stage1
     stage1_records = splits["train"] + splits["val"]
     targets = build_targets(model.llm, tokenizer, stage1_records, records)
@@ -145,6 +167,11 @@ def run_stage1(cfg: Cfg, model, tokenizer, splits, records, image_root: Path, ou
     val_ds = ImageRecordDataset(splits["val"], image_root, cfg.vision, semantic_view)
     steps_path = out_dir / "stage1_steps.jsonl"
     result = train_stage1(model, head, train_ds, val_ds, targets, s1, cfg.run.seed, log, steps_path)
+    if model.has_lora:
+        moved = changed_tensors(lora_start, lora_digests(model))
+        if moved:
+            raise AssertionError(f"Stage 1 changed {len(moved)} LoRA tensor(s): {moved[:5]}")
+        model.set_lora_trainable(True)
     for epoch, seen in enumerate(result["samples_per_epoch"]):
         manifest.record_count(f"stage1_train_epoch{epoch}_samples", len(train_ds), seen)
     for epoch, seen in enumerate(result["val_samples_per_epoch"]):
@@ -160,7 +187,8 @@ def run_stage1(cfg: Cfg, model, tokenizer, splits, records, image_root: Path, ou
     record = {k: result[k] for k in ("history", "optimizer_steps", "best_val_align_loss", "freeze_audit")}
     record.update(n_classes=len(targets.classes), n_caption_targets=int(targets.vectors.shape[0]),
                   stage2_aux=s2.to_dict())
-    return {"digests_start": digests_start, "aux": aux, "record": record}
+    return {"digests_start": digests_start, "aux": aux, "record": record,
+            "lora_unchanged": True if model.has_lora else None}
 
 
 def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest, log):
@@ -190,31 +218,48 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
         stage1 = run_stage1(cfg, model, tokenizer, splits, records, image_root, out_dir, manifest, log)
     meta = {"kind": cfg.projector.kind, "fusion": cfg.fusion.kind if "fusion" in cfg else None,
             "n_visual_tokens": model.n_visual, "two_stage": stage1 is not None, "config_sha256": config_sha256(cfg)}
+    lora_cfg = cfg.llm.lora if "lora" in cfg.llm else None
+    if lora_cfg is not None:
+        meta["lora"] = lora_cfg.to_dict()
     steps_path = out_dir / "train_steps.jsonl"
 
     def save_best(epoch: int, val_nll: float, projector) -> None:
         save_projector(projector, out_dir / "projector.pt", {**meta, "epoch": epoch, "val_nll": val_nll})
-        log(f"saved projector checkpoint (epoch {epoch}, val_nll {val_nll:.4f})")
+        if lora_cfg is not None:  # the projector and the LoRA matrices of one epoch belong together
+            save_lora(model.llm, out_dir / "lora.pt", {**meta, "epoch": epoch, "val_nll": val_nll})
+        log(f"saved projector{'' if lora_cfg is None else ' + LoRA'} checkpoint (epoch {epoch}, "
+            f"val_nll {val_nll:.4f})")
 
+    lora_before_stage2 = lora_digests(model)
     result = train_projector(model, train_ds, val_ds, cfg.train, tokenizer.pad_token_id, cfg.run.seed, log,
                              step_log_path=steps_path, on_epoch_best=save_best,
-                             aux_loss=None if stage1 is None else stage1["aux"])
+                             aux_loss=None if stage1 is None else stage1["aux"],
+                             lora_lr=None if lora_cfg is None else lora_cfg.lr)
     for epoch, seen in enumerate(result["samples_per_epoch"]):
         manifest.record_count(f"train_epoch{epoch}_samples", len(train_ds), seen)
     for epoch, seen in enumerate(result["val_samples_per_epoch"]):
         manifest.record_count(f"val_epoch{epoch}_samples", len(val_ds), seen)
     if stage1 is None:
-        manifest.set("freeze_audit", result["freeze_audit"])
+        audit = dict(result["freeze_audit"])
     else:  # both stages: digests from before Stage 1 against the state after Stage 2 (raises on any change)
-        assert_trainable_exact(model, "projector.")
+        assert_trainable_exact(model, "projector.", lora=lora_cfg is not None)
         overall = freeze_audit(stage1["digests_start"], frozen_digests(model.frozen_parts()))
-        manifest.set("freeze_audit", {**overall, "scope": "stage1_start_to_stage2_end",
-                                      "stage1": stage1["record"]["freeze_audit"], "stage2": result["freeze_audit"]})
+        audit = {**overall, "scope": "stage1_start_to_stage2_end", "stage1": stage1["record"]["freeze_audit"],
+                 "stage2": result["freeze_audit"]}
+    if lora_cfg is not None:  # trainable, so outside the frozen digests above; their movement is recorded here
+        lora_after = lora_digests(model)
+        audit["lora"] = {"excluded_from_frozen_digests": True, "n_tensors": len(lora_after),
+                         "n_changed_in_training": len(changed_tensors(lora_before_stage2, lora_after)),
+                         "stage1_unchanged": None if stage1 is None else stage1["lora_unchanged"]}
+    manifest.set("freeze_audit", audit)
     if not steps_path.exists():
         _write_jsonl(steps_path, result["step_log"])
     manifest.add_artifact("train_steps", steps_path, out_dir)
     save_projector(model.projector, out_dir / "projector.pt", meta)
     manifest.add_artifact("projector", out_dir / "projector.pt", out_dir)
+    if lora_cfg is not None:
+        save_lora(model.llm, out_dir / "lora.pt", meta)
+        manifest.add_artifact("lora", out_dir / "lora.pt", out_dir)
 
     model.eval()
     scorer = StitchedScorer(model, tokenizer, make_dataset, cfg.eval, cfg.chat.answer_suffix)
@@ -238,7 +283,7 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
               "cosine": {**{tower: cosine_report(tokens, labels) for tower, tokens in raw.items()},
                          "projected": cosine_report(proj, labels)},
               "swap": swap_reports}
-    probe = probe_features(model.vision, cfg, splits, image_root, device, manifest, model.vision_semantic)
+    probe = probe_features(model.vision, cfg, splits, image_root, device, manifest, model.vision_semantic, out_dir)
     report["probe_macro_f1"] = probe["test_macro_f1"]
     report["llm_macro_f1"] = metrics.get("classify", {}).get("macro_f1")
     report["verdict"] = verdict(report, d.thresholds)
@@ -265,11 +310,11 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     manifest.add_artifact("batch_summary", out_dir / "batch_summary.json", out_dir)
 
 
-def run_linear_probe(cfg: Cfg, splits, image_root: Path, device: str, manifest: RunManifest):
+def run_linear_probe(cfg: Cfg, splits, image_root: Path, out_dir: Path, device: str, manifest: RunManifest):
     """Probe-only run: frozen tower features -> ridge probe + kNN caption retrieval (no LLM)."""
     tower, n_visual, info = build_vision_tower(cfg, device)
     manifest.set("models", {"vision": info, "n_visual_tokens": n_visual})
-    probe = probe_features(tower, cfg, splits, image_root, device, manifest)
+    probe = probe_features(tower, cfg, splits, image_root, device, manifest, out_dir=out_dir)
     manifest.set("metrics", {"probe": {k: v for k, v in probe.items() if k != "test_predictions"}})
     manifest.set("diagnostics", {"probe_macro_f1": probe["test_macro_f1"]})
 
@@ -329,7 +374,7 @@ def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch:
         if cfg.run.kind == "stitch":
             run_stitch(cfg, splits, records, image_root, out_dir, device, manifest, log)
         elif cfg.run.kind == "linear_probe":
-            run_linear_probe(cfg, splits, image_root, device, manifest)
+            run_linear_probe(cfg, splits, image_root, out_dir, device, manifest)
         else:
             run_native(cfg, splits, records, image_root, out_dir, device, manifest)
         manifest.add_artifact("run_log", log_path, out_dir)

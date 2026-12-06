@@ -1,4 +1,4 @@
-"""Projector-only training loop.
+"""Projector training loop (projector + LLM-LoRA matrices when ``llm.lora`` is configured).
 
 Guards (all raise, none are logged-and-continued):
 - the trainable set must be exactly ``projector.*``, checked before training and again at every
@@ -15,6 +15,11 @@ Guards (all raise, none are logged-and-continued):
 
 ``aux_loss`` (two-stage runs, ``stage1_align.Stage2Aux``) adds a per-micro-batch term to the LM loss; the
 logged ``loss``, the epoch means and model selection stay on the LM answer NLL alone.
+
+LLM-LoRA runs (``model.has_lora``) train two AdamW parameter groups under the same warmup / decay schedule:
+the projector at ``train.lr`` and the ``lora_A`` / ``lora_B`` matrices at ``lora_lr`` (``llm.lora.lr``). Every
+guard above then admits exactly projector + LoRA; the freeze audit still covers every base LLM weight. Gradient
+clipping, the finiteness check and ``select_by=val_loss`` cover both groups.
 """
 from __future__ import annotations
 
@@ -31,6 +36,7 @@ from torch.utils.data import DataLoader
 from src.data.defect_dataset import collate
 from src.models.freeze_guard import (assert_no_frozen_grads, assert_optimizer_params, assert_trainable_exact,
                                      freeze_audit, frozen_digests)
+from src.models.lora import load_lora_state, lora_state_dict
 from src.utils.manifest import sha256_file
 
 
@@ -57,7 +63,8 @@ def mean_answer_nll(model, loader: DataLoader) -> tuple[float, int]:
 
 
 def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed: int, log=print,
-                    step_log_path: str | Path | None = None, on_epoch_best=None, aux_loss=None) -> dict:
+                    step_log_path: str | Path | None = None, on_epoch_best=None, aux_loss=None,
+                    lora_lr: float | None = None) -> dict:
     """Train ``model.projector`` in place. Returns history, per-step log, sample counts and the freeze audit.
 
     One optimizer step = ``train.grad_accum`` micro-batches (the last step of an epoch may use fewer).
@@ -66,23 +73,35 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     When ``step_log_path`` is set, each optimizer step is streamed and flushed to disk; ``on_epoch_best``
     (if provided) is called with ``(epoch, val_nll, model.projector)`` whenever the tracked checkpoint updates.
     ``aux_loss(model, batch) -> (loss, parts)`` is added to every micro-batch's LM loss before backward.
+    ``lora_lr`` is required exactly when the model carries LoRA matrices; their state is restored and checked
+    together with the projector's.
     """
     precision = train_cfg.precision
     # including_emulation=False: a T4 "supports" bf16 only through slow emulation, which must not pass
     if precision == "bf16" and model.device.type == "cuda" and not torch.cuda.is_bf16_supported(
             including_emulation=False):
         raise RuntimeError("train.precision=bf16 but this GPU has no native bf16 (e.g. T4); use fp16")
-    assert_trainable_exact(model, "projector.")
+    lora = model.has_lora
+    if lora and lora_lr is None:
+        raise ValueError("the model has LoRA modules: lora_lr (llm.lora.lr) is required")
+    if not lora and lora_lr is not None:
+        raise ValueError(f"lora_lr={lora_lr} given but the model has no LoRA modules")
+    assert_trainable_exact(model, "projector.", lora=lora)
     frozen = model.frozen_parts()  # {"vision", ["vision_semantic"], "llm"}
-    digests_before = frozen_digests(frozen)
+    digests_before = frozen_digests(frozen)  # LoRA matrices excluded, every base weight included
+    lora_params = model.lora_parameters() if lora else []
 
     gen = torch.Generator().manual_seed(seed)
     col = partial(collate, pad_token_id=pad_token_id, padding_side="right")
     train_loader = DataLoader(train_ds, batch_size=train_cfg.batch_size, shuffle=True, generator=gen, collate_fn=col)
     val_loader = DataLoader(val_ds, batch_size=train_cfg.batch_size, shuffle=False, collate_fn=col)
 
-    opt = torch.optim.AdamW(model.projector.parameters(), lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
-    assert_optimizer_params(opt, model.projector)
+    groups = [{"params": list(model.projector.parameters()), "lr": train_cfg.lr}]
+    if lora:
+        groups.append({"params": lora_params, "lr": lora_lr})
+    opt = torch.optim.AdamW(groups, weight_decay=train_cfg.weight_decay)
+    assert_optimizer_params(opt, model.projector, lora_params)
+    trainable = list(model.projector.parameters()) + lora_params
     steps_per_epoch = math.ceil(len(train_loader) / train_cfg.grad_accum)
     total_steps = steps_per_epoch * train_cfg.epochs
     warmup = int(train_cfg.warmup_ratio * total_steps)
@@ -115,13 +134,14 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
             window.append(float(loss))
             last = seen == len(train_ds)
             if micro % train_cfg.grad_accum == 0 or last:
-                assert_trainable_exact(model, "projector.")
+                assert_trainable_exact(model, "projector.", lora=lora)
                 for part_name, part in frozen.items():
-                    assert_no_frozen_grads(part, part_name)
+                    assert_no_frozen_grads(part, part_name, allow_lora=lora and part_name == "llm")
                 scaler.unscale_(opt)
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.projector.parameters(), train_cfg.grad_clip))
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, train_cfg.grad_clip))
                 scale_before = scaler.get_scale() if scaler.is_enabled() else None
-                lr_used = sched.get_last_lr()[0]
+                lrs_used = sched.get_last_lr()  # one per parameter group: [projector] or [projector, LoRA]
+                lr_used = lrs_used[0]
                 scaler.step(opt)
                 scaler.update()
                 skipped = scaler.is_enabled() and scaler.get_scale() < scale_before
@@ -135,12 +155,18 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
                 bad = [n for n, p in model.projector.named_parameters() if not torch.isfinite(p).all()]
                 if bad:
                     raise FloatingPointError(f"non-finite projector weights {bad} after step {step}")
+                bad = [n for n, p in model.llm.named_parameters() if lora and p.requires_grad
+                       and not torch.isfinite(p).all()]
+                if bad:
+                    raise FloatingPointError(f"non-finite LoRA weights {bad} after step {step}")
                 step += 1
                 step_rec = {"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
                             "grad_norm": grad_norm if math.isfinite(grad_norm) else None,  # inf on fp16 overflow
                             "skipped": bool(skipped)}
                 if aux_loss is not None:
                     step_rec["aux_loss"] = sum(aux_window) / len(aux_window)
+                if lora:
+                    step_rec["lora_lr"] = lrs_used[1]
                 step_log.append(step_rec)
                 if step_log_path is not None:
                     with open(step_log_path, "a", encoding="utf-8") as fh:
@@ -165,13 +191,16 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
             history[-1]["train_aux_loss_mean"] = aux_running / max(1, micro)
         log(f"epoch {epoch} done: train {running / max(1, micro):.4f} val {val_nll:.4f}")
         if train_cfg.select_by == "val_loss" and val_nll < best_val:
-            best_val, best_state = val_nll, copy.deepcopy(model.projector.state_dict())
+            best_val = val_nll
+            best_state = (copy.deepcopy(model.projector.state_dict()), lora_state_dict(model.llm) if lora else None)
             if on_epoch_best is not None:
                 on_epoch_best(epoch, val_nll, model.projector)
         elif train_cfg.select_by == "last" and on_epoch_best is not None:
             on_epoch_best(epoch, val_nll, model.projector)
     if train_cfg.select_by == "val_loss":
-        model.projector.load_state_dict(best_state)
+        model.projector.load_state_dict(best_state[0])
+        if lora:
+            load_lora_state(model.llm, best_state[1])
     audit = freeze_audit(digests_before, frozen_digests(model.frozen_parts()))  # raises on any changed tensor
     return {"history": history, "step_log": step_log, "optimizer_steps": step, "overflow_skips": overflow_skips,
             "samples_per_epoch": samples_per_epoch, "val_samples_per_epoch": val_samples_per_epoch,

@@ -43,6 +43,17 @@ def format_options(options: dict[str, str], option_format: str) -> str:
     return "\n".join(option_format.format(letter=k, text=v) for k, v in options.items())
 
 
+def classify_options(record_id: str, category: str, space: dict[str, list[str]], seed: int) -> dict[str, str]:
+    """Letter -> defect name for one image's classify question: every label of ``category`` (incl. ``good``),
+    shuffled with a seed derived from ``seed`` and the record id. Also used offline by
+    ``colab/compare_sessions.py`` to map a predicted letter in ``predictions.jsonl`` back to its label."""
+    names = list(space[category])
+    random.Random(f"{seed}:classify:{record_id}").shuffle(names)
+    if len(names) > len(LETTERS):
+        raise ValueError(f"category {category} has more labels than option letters")
+    return {LETTERS[i]: n for i, n in enumerate(names)}
+
+
 def build_task_samples(records: list[dict], tasks: list[str], mcq_types: list[str], prompt: Cfg,
                        space: dict[str, list[str]], seed: int) -> list[dict]:
     """Expand image records into caption / classify / mcq samples (deterministic order).
@@ -62,12 +73,8 @@ def build_task_samples(records: list[dict], tasks: list[str], mcq_types: list[st
                             "mcq_type": None, "question": prompt.caption_question, "answer": r["caption"],
                             "options": None})
         if "classify" in tasks:
-            names = list(space[r["category"]])
-            random.Random(f"{seed}:classify:{r['sample_id']}").shuffle(names)
-            if len(names) > len(LETTERS):
-                raise ValueError(f"category {r['category']} has more labels than option letters")
-            options = {LETTERS[i]: n for i, n in enumerate(names)}
-            answer = LETTERS[names.index(r["defect"])]
+            options = classify_options(r["sample_id"], r["category"], space, seed)
+            answer = LETTERS[list(options.values()).index(r["defect"])]
             samples.append({**base, "sample_id": f"{r['sample_id']}::classify", "task": "classify",
                             "mcq_type": None, "options": options, "answer": answer,
                             "question": prompt.classify_question.format(

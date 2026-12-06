@@ -15,6 +15,9 @@ A stitch config may add the pair ``vision_semantic`` (a second frozen tower, Sig
 A stitch config may also add ``align`` (two-stage training, ``src/engine/stage1_align.py``): Stage 1 trains
 the projector against frozen caption embeddings and the category/defect labels without running the LLM
 decoder; Stage 2 is the usual ``train`` section plus the optional anti-collapse terms of ``align.stage2``.
+
+``llm.lora`` is the one optional *field* (a whole sub-section, ``src/models/lora.py``): absent means the LLM
+stays fully frozen, present means every sub-field is required. With ``align``, LoRA only trains in Stage 2.
 """
 from __future__ import annotations
 
@@ -44,6 +47,7 @@ class F:
     schema: dict | None = None  # nested schema for sections
     min_len: int = 0  # minimum list length
     unique: bool = True  # list items must be distinct (off for numeric vectors such as image_std)
+    optional: bool = False  # the key may be absent (no default is filled in); if present it is checked as usual
 
 
 DTYPES = ("float32", "float16", "bfloat16")
@@ -153,6 +157,13 @@ ALIGN = {
     "stage1": F("section", schema=ALIGN_STAGE1),
     "stage2": F("section", schema=ALIGN_STAGE2),
 }
+LORA = {  # low-rank adapters on named nn.Linear layers of the frozen LLM; base weights stay frozen and audited
+    "rank": F("int"),
+    "alpha": F("float"),               # update scaled by alpha / rank
+    "dropout": F("float"),             # dropout on the LoRA branch input only (train mode)
+    "target_modules": F("list", item="str", min_len=1),  # attribute names, e.g. [q_proj, v_proj]
+    "lr": F("float"),                  # LoRA parameter group; the projector keeps train.lr
+}
 LLM = {
     "model_id": F("str"),
     "revision": F("str"),
@@ -162,6 +173,7 @@ LLM = {
     "dtype": F("str", choices=DTYPES),
     "load_in_4bit": F("bool"),
     "attn_implementation": F("str", choices=("sdpa", "eager")),
+    "lora": F("section", optional=True, schema=LORA),
 }
 PROMPT = {
     "system": F("str"),
@@ -307,12 +319,13 @@ def _check_section(data: Any, schema: dict, path: str) -> dict:
     unknown = sorted(set(data) - set(schema))
     if unknown:
         raise ConfigError(f"{path}: unknown field(s) {unknown}")
-    missing = sorted(set(schema) - set(data))
+    missing = sorted(k for k in set(schema) - set(data) if not schema[k].optional)
     if missing:
         raise ConfigError(f"{path}: missing required field(s) {missing}")
     out = {}
     for key, spec in schema.items():
-        out[key] = _check_value(data[key], spec, f"{path}.{key}")
+        if key in data:  # an absent optional field stays absent (config hashes of older configs do not change)
+            out[key] = _check_value(data[key], spec, f"{path}.{key}")
     return out
 
 
@@ -467,6 +480,14 @@ def _cross_checks(c: dict) -> None:
                 f"train.precision={c['train']['precision']} does not match llm.dtype={llm['dtype']}")
         if llm["load_in_4bit"] and run["backend"] != "hf":
             raise ConfigError("llm.load_in_4bit is only available with run.backend=hf")
+        if "lora" in llm:
+            lo = llm["lora"]
+            if lo["rank"] < 1:
+                raise ConfigError("llm.lora.rank must be >= 1")
+            if lo["alpha"] <= 0 or lo["lr"] <= 0:
+                raise ConfigError("llm.lora.alpha and llm.lora.lr must be positive")
+            if not 0 <= lo["dropout"] < 1:
+                raise ConfigError("llm.lora.dropout must be in [0, 1)")
 
     if "chat" in c:
         ch = c["chat"]

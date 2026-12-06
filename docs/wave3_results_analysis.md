@@ -1,4 +1,4 @@
-# Wave 3全量結果分析與Wave 4設計動機
+# Wave 3全量結果分析與Wave 4、Wave 5設計動機
 
 資料來源：`results/20261201-071440-full/results_summary.md`與同一個session的10份`run_manifest.json`。Colab上的GPU是NVIDIA L4(manifest的`environment.gpu`)，全部run都加了`configs/overlays/bf16.yaml`，bundle commit `8f4e2e2`(dirty=False)。10組run都是completed，拉回本地重驗manifest(樣本數expected=actual、artifact SHA256、凍結稽核)全部OK，沒有跳過的run。
 
@@ -81,7 +81,33 @@ Wave 3留下的瓶頸是：凍結的DINOv2特徵分得出86類(probe 0.765)，�
 3. 518px與雙視覺兩組的BLEU-4與型態詞recall應至少維持Wave 3同類run的水準(0.288 / 0.493與0.295 / 0.479)，同時分類F1應高於Wave 3的0.168；caption降、F1升代表64個token裝不下518px的細節。
 4. 每組都看swap ΔNLL normal與diff-label是否維持在Resampler的量級(0.575 / 0.382)以上；MCQ總分只作輔助(見發現三)。
 
-## 7. 限制
+## 7. Wave 5設計：LLM-LoRA消融與跨session錯誤案例
+
+Wave 4的預期2留了一個分支：兩階段對齊若把跨圖cosine壓下來、分類F1卻沒動，瓶頸就在凍結LLM讀取視覺token的方式。Wave 5直接測這個分支，在Qwen2.5-1.5B每層的`q_proj`與`v_proj`各加一組r=8的LoRA(alpha=16、dropout 0.05，28層共56個Linear、約1.09M個fp32參數)，不引入`peft`，由`src/models/lora.py`的`LoRALinear`實作。
+
+- **初始化與凍結**：`lora_B`初始為0，step 0的輸出與凍結LLM逐位元相同(測試用`torch.equal`比)。base權重仍是`requires_grad=False`，凍結稽核照樣對每個base LLM tensor與DINOv2 tensor取SHA256，只排除`lora_A`/`lora_B`，它們的變動另記在`freeze_audit.lora`。
+- **兩個學習率**：Projector用`train.lr`(5e-4)，LoRA用`llm.lora.lr`(1e-4)，共用同一組warmup + cosine。
+- **兩階段run**：Stage 1只訓Resampler，LoRA凍結也不進optimizer，Stage 1結束時LoRA的SHA256必須與開始時相同；Stage 2才一起訓Resampler與LoRA。
+
+| config | 與哪一組比 | 唯一的差異 |
+| :--- | :--- | :--- |
+| `stitch_dinov2_resampler_lora.yaml` | `stitch_dinov2_resampler` | 多了`llm.lora` |
+| `stitch_dinov2_resampler_2stage_lora.yaml` | `stitch_dinov2_resampler_2stage` | 多了`llm.lora`(只在Stage 2訓練) |
+
+**事先寫下的預期與判準**(跑之前鎖定)：
+
+1. `stitch_dinov2_resampler_lora`的分類Macro-F1應高於0.328。若F1升了，swap diff-label ΔNLL卻沒有高於0.382，LoRA學到的多半是答案的文字分佈而不是更會讀圖，要對照Permuted run(發現三)再判讀。
+2. 兩階段 + LoRA若高於單獨兩階段，表示Stage 1保住的判別力要LLM端一起調才讀得出來；兩者持平則瓶頸仍在投影端。
+3. 兩組都離probe上界(0.765)很遠時，下一個變數是LoRA的範圍(`k_proj`、`o_proj`或MLP層)，不是再換接法。
+
+錯誤案例改用`colab/compare_sessions.py`看：讀多個session裡通過`verify_manifest`的run，輸出總排行、15類別分類F1 heatmap、F1對swap ΔNLL散點與`error_cases.md`。`predictions.jsonl`只存分類題的選項字母，工具用run自己的split seed重建選項順序換回label，每題的GT字母與每個run的整體Macro-F1都要和紀錄完全一致才繼續。在Wave 3全量session上跑出來的結果：
+
+- 302張test圖的分類題，Resampler答對而主實驗(2層MLP)答錯的有89張，反過來只有24張；其他6個對照組(含原生Qwen2.5-VL)對主實驗的淨差在+4到+17之間。
+- 15個類別裡Resampler的分類F1全部高於主實驗。最低的三類是pill(0.15)、zipper(0.16)與capsule(0.20)；toothbrush的1.00只有8張test圖，不能當成已經解決。
+- Resampler答錯168張：漏報(有缺陷判成good)21張、誤報(good判成缺陷)9張，其餘138張是同一類別內認錯缺陷類型。它最有把握的10個錯誤裡卻有8個是漏報，caption也寫"No defect is visible on the object."，所以高信心錯誤和大多數錯誤是兩種問題。主實驗的233個錯誤裡誤報有56個，Resampler把誤報降到9個。
+- 「最強模型錯、probe對」要逐張的probe預測，Wave 3的run只在manifest存了probe的整體指標，這一節在Wave 3 session上改列最強模型最有把握的錯誤並標「未記錄」。pipeline現在每個run都寫`probe_predictions.jsonl`，Wave 5的session會直接篩出這類樣本。
+
+## 8. 限制
 
 - 每個接法只跑了一個seed(0)，0.155~0.185之間的差距在單seed下不能解讀為接法優劣；0.328與0.901的差距夠大，但仍需第二個seed確認。
 - cosine、norm與swap診斷用的是test中固定抽出的96張圖，不是全部302張。

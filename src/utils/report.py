@@ -26,14 +26,18 @@ def get(d: dict, *path):
 
 
 def connector(m: dict) -> str:
-    """How a run feeds vision into the LLM: the projector kind, or ``dual <fusion> (<towers>, <head>)``."""
+    """How a run feeds vision into the LLM: the projector kind, or ``dual <fusion> (<towers>, <head>)``;
+    an LLM-LoRA run adds `` + LLM-LoRA r<rank>``."""
     cfg = m.get("config", {})
     if "projector" not in cfg:
         return "-"
     kind = cfg["projector"]["kind"]
+    lora = cfg.get("llm", {}).get("lora")
+    suffix = "" if lora is None else f" + LLM-LoRA r{lora['rank']}"
     if "fusion" not in cfg:
-        return kind
-    return f"dual {cfg['fusion']['kind']} ({cfg['vision_semantic']['family']} + {cfg['vision']['family']}, {kind})"
+        return kind + suffix
+    return (f"dual {cfg['fusion']['kind']} ({cfg['vision_semantic']['family']} + {cfg['vision']['family']}, {kind})"
+            + suffix)
 
 
 def summarize(session: dict, manifests: dict[str, dict], problems: dict[str, list[str]]) -> str:

@@ -27,7 +27,8 @@ def test_expected_config_set_exists():
             "stitch_dinov2_pixelshuffle_hires.yaml", "stitch_dinov2_mlp_normgate.yaml",
             "stitch_dinov2_resampler.yaml", "stitch_dual_siglip_dinov2_concat.yaml", "stitch_dual_eagle_style_seq.yaml",
             "stitch_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_hires518_2stage.yaml",
-            "stitch_dual_siglip_dinov2_resampler_2stage.yaml"} <= set(ALL_CONFIGS)
+            "stitch_dual_siglip_dinov2_resampler_2stage.yaml", "stitch_dinov2_resampler_lora.yaml",
+            "stitch_dinov2_resampler_2stage_lora.yaml"} <= set(ALL_CONFIGS)
     assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml"} <= set(OVERLAYS)
 
 
@@ -149,6 +150,24 @@ def test_cross_field_checks(mutate, match):
     raw = raw_config()
     mutate(raw)
     with pytest.raises(ConfigError, match=match):
+        validate_config(raw)
+
+
+def test_optional_llm_lora_is_absent_from_every_pre_wave5_config():
+    for name in ALL_CONFIGS:
+        raw = raw_config(name)
+        if "llm" in raw:
+            assert ("lora" in raw["llm"]) == name.endswith("_lora.yaml"), name
+
+
+def test_llm_lora_must_be_complete_when_present():
+    raw = raw_config("stitch_dinov2_resampler_lora.yaml")
+    del raw["llm"]["lora"]["alpha"]
+    with pytest.raises(ConfigError, match=r"llm.lora: missing required field.*alpha"):
+        validate_config(raw)
+    raw = raw_config()
+    raw["llm"]["lora"] = {"rank": 8}
+    with pytest.raises(ConfigError, match="missing required field"):
         validate_config(raw)
 
 
