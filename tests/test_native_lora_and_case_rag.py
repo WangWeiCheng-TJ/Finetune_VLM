@@ -1,9 +1,11 @@
-"""Wave 7: native VLM + LoRA trainer (stub model, no 3B download) and the controlled-attribute Case-RAG refusal gate."""
+"""Wave 7: native VLM + LoRA trainer (stub model, no 3B download) and the controlled-attribute Case-RAG refusal gate;
+Wave 8: the visual-text conflict gate, the visual similarity floor and text_only vs visual_grounded."""
 from __future__ import annotations
 
 import copy
 import json
 import math
+import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,14 +20,14 @@ from src.data.defect_dataset import build_task_samples, label_space
 from src.data.split_guard import group_split
 from src.engine import case_rag
 from src.engine import pipeline as pipeline_mod
-from src.engine.case_rag import (STATUS_MATCH, STATUS_NORMAL, STATUS_REFUSE, HistoricalCaseBank,
+from src.engine.case_rag import (STATUS_CONFLICT, STATUS_MATCH, STATUS_NORMAL, STATUS_REFUSE, HistoricalCaseBank,
                                  extract_structured_attributes, image_level_rows, jaccard, run_case_rag)
 from src.engine.evaluator import native_messages
 from src.engine.native_trainer import (answer_nll, chat_texts, encode_native_sample, native_frozen_digests,
                                        train_native_vlm_lora)
 from src.models.lora import LoRALinear, inject_lora, load_lora
 from src.models.stitched_vlm import ToyTokenizer
-from src.utils.manifest import verify_manifest
+from src.utils.manifest import sha256_file, verify_manifest
 
 NATIVE_LORA = "baseline_native_vlm_lora.yaml"
 NATIVE_ZERO = "baseline_native_vlm_zero.yaml"
@@ -603,3 +605,204 @@ def test_case_rag_refuses_a_run_that_fails_verification_or_contradicts_its_optio
     (broken / "run_manifest.json").write_text(json.dumps(bad), encoding="utf-8")
     with pytest.raises(ValueError, match="verify_manifest"):
         run_case_rag(broken, tmp_path / "rag")
+
+
+# ---------------------------------------------------------------- Wave 8: visual-grounded Case-RAG
+
+def test_visual_text_conflict_refuses_a_self_consistent_wrong_label():
+    bank = HistoricalCaseBank([case("c1"), case("c2", loc=("right",), mor=("hole",), label="widget/hole")])
+    attr = extract_structured_attributes(row(), KW)  # VLM: widget/scratch, its caption says "upper left ... scratch"
+    text = bank.query_with_refusal(attr)
+    assert text["status"] == STATUS_MATCH and "visual_check" not in text  # the text gate is convinced
+    conflict = bank.query_with_refusal(attr, visual_consensus_label="widget/hole", visual_source="dinov2_probe")
+    assert conflict["status"] == STATUS_CONFLICT == "REFUSED_VISUAL_TEXT_CONFLICT"
+    assert conflict["retrieved_cases"] == [] and conflict["n_candidates"] == 2
+    vc = conflict["visual_check"]
+    assert vc["agrees"] is False and vc["visual_consensus_label"] == "widget/hole"
+    assert vc["conflict_evidence"] == {"vlm_predicted_label": "widget/scratch", "vlm_confidence": 0.9,
+                                       "vlm_location_terms": ["corner", "left", "upper"],
+                                       "vlm_morphology_terms": ["scratch"], "visual_consensus_label": "widget/hole",
+                                       "visual_source": "dinov2_probe"}
+    assert "widget/scratch" in conflict["reason"] and "widget/hole" in conflict["reason"]
+    # a normal reading of the image, or a label of another category, is a conflict too
+    assert bank.query_with_refusal(attr, visual_consensus_label="widget/good")["status"] == STATUS_CONFLICT
+    assert bank.query_with_refusal(attr, visual_consensus_label="gadget/hole")["status"] == STATUS_CONFLICT
+    # the conflict wins over "no case of the category": the evidence names both readings
+    lone = HistoricalCaseBank([case("g1", label="gadget/hole")]).query_with_refusal(
+        attr, visual_consensus_label="widget/hole")
+    assert lone["status"] == STATUS_CONFLICT and lone["n_candidates"] == 0
+    with pytest.raises(ValueError, match="category/defect"):
+        bank.query_with_refusal(attr, visual_consensus_label="hole")
+
+
+def test_an_agreeing_visual_reading_leaves_the_text_answer_unchanged():
+    bank = HistoricalCaseBank([case("c1"), case("c2", label="widget/hole")])
+    attr = extract_structured_attributes(row(), KW)
+    text = bank.query_with_refusal(attr)
+    agree = bank.query_with_refusal(attr, visual_consensus_label="widget/scratch", visual_source="dinov2_probe")
+    vc = agree.pop("visual_check")
+    assert agree == text and vc["agrees"] is True and "conflict_evidence" not in vc
+    # predicted normal: no retrieval and no refusal, the disagreement is only recorded
+    normal = bank.query_with_refusal(extract_structured_attributes(row(predicted="widget/good"), KW),
+                                     visual_consensus_label="widget/hole")
+    assert normal["status"] == STATUS_NORMAL and normal["visual_check"]["agrees"] is False
+    # the text gate still refuses weak evidence when the visual reading agrees
+    weak = bank.query_with_refusal(extract_structured_attributes(row(predicted="widget/bent", caption="top bent"), KW),
+                                   visual_consensus_label="widget/bent")
+    assert weak["status"] == STATUS_REFUSE and weak["visual_check"]["agrees"] is True
+
+
+def test_min_visual_sim_refuses_an_image_unlike_every_case_of_its_predicted_label():
+    bank = HistoricalCaseBank([case("c1", feature=[1.0, 0.0]), case("c2", label="widget/hole", feature=[0.0, 1.0]),
+                               case("c3", label="widget/bent")])
+    attr = extract_structured_attributes(row(), KW)
+    q = [0.6, 0.8]  # cosine 0.6 to c1 (the only widget/scratch case), 0.8 to c2 (another label: not counted)
+    low = bank.query_with_refusal(attr, feature=q, min_visual_sim=0.7)
+    assert low["status"] == STATUS_REFUSE and low["retrieved_cases"] == []
+    assert low["visual_check"]["max_same_label_cosine"] == pytest.approx(0.6) and "min_visual_sim 0.7" in low["reason"]
+    ok = bank.query_with_refusal(attr, feature=q, min_visual_sim=0.5)
+    assert ok["status"] == STATUS_MATCH and ok["visual_check"]["max_same_label_cosine"] == pytest.approx(0.6)
+    assert ok["retrieved_cases"][0]["components"]["visual"] == pytest.approx(0.6)
+    bent = extract_structured_attributes(row(predicted="widget/bent", caption="top bent"), KW)
+    no_feat = bank.query_with_refusal(bent, feature=q, min_visual_sim=0.1)
+    assert no_feat["status"] == STATUS_REFUSE and "no feature-bearing case" in no_feat["reason"]
+    loo = bank.query_with_refusal(attr, feature=q, min_visual_sim=0.1, exclude_case_ids=["c1"])
+    assert loo["status"] == STATUS_REFUSE and loo["visual_check"]["max_same_label_cosine"] is None
+    with pytest.raises(ValueError, match="min_visual_sim needs a query feature"):
+        bank.query_with_refusal(attr, min_visual_sim=0.5)
+    with pytest.raises(ValueError, match="min_visual_sim needs a query feature"):
+        bank.query_with_refusal(attr, feature=q, min_visual_sim=1.5)
+
+
+def test_visual_consensus_is_the_majority_of_the_nearest_cases_of_the_category():
+    bank = HistoricalCaseBank([case("c1", feature=[1.0, 0.0]), case("c2", label="widget/hole", feature=[0.9, 0.1]),
+                               case("c3", label="widget/hole", feature=[0.8, 0.2]), case("c4", feature=[0.0, 1.0]),
+                               case("g1", label="gadget/dent", feature=[1.0, 0.0]), case("c5", label="widget/bent")])
+    q = [1.0, 0.0]
+    assert bank.visual_consensus(q, "widget", k=1) == "widget/scratch"
+    assert bank.visual_consensus(q, "widget", k=3) == "widget/hole"  # 2 votes against 1
+    assert bank.visual_consensus(q, "widget", k=2) == "widget/scratch"  # 1 vote each: larger summed cosine
+    assert bank.visual_consensus(q, "widget", k=1, exclude_case_ids=["c1"]) == "widget/hole"
+    assert bank.visual_consensus(q, "toaster", k=3) is None  # no feature-bearing case of the category
+    with pytest.raises(ValueError, match="k >= 1"):
+        bank.visual_consensus(q, "widget", k=0)
+
+
+def _run_with_probe(native_lora_run, dest, flip_first: bool = True):
+    """Copy of the stub run with a probe_predictions.jsonl artifact: the probe reads the GT label, except (when
+    ``flip_first``) on the first image the VLM calls a defect, where it reads another label of the category."""
+    _, root, m, _ = native_lora_run
+    shutil.copytree(root / "out", dest)
+    preds = [json.loads(x) for x in (dest / "predictions.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows = image_level_rows(m, preds)
+    probe, flipped = {}, None
+    for r in rows:
+        probe[r["sample_id"]] = r["label"]
+        if flip_first and flipped is None and not r["predicted_label"].endswith("/good"):
+            others = sorted({x["label"] for x in rows if x["category"] == r["category"]} - {r["predicted_label"]})
+            probe[r["sample_id"]], flipped = others[0], r["sample_id"]
+    lines = [json.dumps({"sample_id": r["sample_id"], "label": r["label"], "predicted": probe[r["sample_id"]]})
+             for r in rows]
+    _write_probe(dest, lines)
+    return rows, probe, flipped
+
+
+def _write_probe(run, lines):
+    """Write probe_predictions.jsonl and register it in the manifest with its SHA256."""
+    path = run / "probe_predictions.jsonl"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    man = json.loads((run / "run_manifest.json").read_text(encoding="utf-8"))
+    man["artifacts"]["probe_predictions"] = {"path": path.name, "sha256": sha256_file(path),
+                                             "bytes": path.stat().st_size}
+    (run / "run_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    assert verify_manifest(man, run) == []
+
+
+def test_case_rag_cli_compares_text_only_with_visual_grounded(native_lora_run, tmp_path):
+    rows, probe, flipped = _run_with_probe(native_lora_run, tmp_path / "run")
+    assert flipped is not None
+    out = tmp_path / "cmp"
+    case_rag.main(["--run-dir", str(tmp_path / "run"), "--out-dir", str(out), "--mode", "compare"])
+    text = json.loads((out / "text_only" / "case_rag_report.json").read_text(encoding="utf-8"))
+    vis = json.loads((out / "visual_grounded" / "case_rag_report.json").read_text(encoding="utf-8"))
+    cmp = json.loads((out / "case_rag_comparison.json").read_text(encoding="utf-8"))
+    assert text["params"]["mode"] == "text_only" and vis["params"]["mode"] == "visual_grounded"
+    assert vis["params"]["visual_source"] == "probe" and vis["provenance"]["probe_predictions_sha256"]
+    assert text["status_counts"][STATUS_CONFLICT] == 0 and all("visual_check" not in r for r in text["results"])
+    # text_only is the Wave 7 answer: same statuses as a plain run on the same folder
+    plain = run_case_rag(tmp_path / "run", tmp_path / "plain")
+    assert [r["status"] for r in plain["results"]] == [r["status"] for r in text["results"]]
+    changed = 0
+    for t, v in zip(text["results"], vis["results"]):
+        disagree = probe[v["sample_id"]] != v["predicted_label"]
+        assert v["visual_check"]["visual_source"] == "dinov2_probe"
+        assert v["visual_check"]["agrees"] is (not disagree)
+        if v["attributes"]["is_anomalous"] and disagree:
+            assert v["status"] == STATUS_CONFLICT and v["retrieved_cases"] == []
+        else:
+            assert v["status"] == t["status"]
+        changed += v["status"] != t["status"]
+    assert next(r for r in vis["results"] if r["sample_id"] == flipped)["status"] == STATUS_CONFLICT
+    # the probe reads the GT, so every wrong defect type and every false positive is refused
+    for g in ("wrong_defect_type", "false_positive"):
+        if vis["groups"][g]["n"]:
+            assert vis["groups"][g]["refusal_rate"] == 1.0
+    assert cmp["n_status_changed"] == changed == len(cmp["status_changed"]) >= 1
+    for g, rec in cmp["groups"].items():
+        assert rec["text_only"]["refusal_rate"] == text["groups"][g]["refusal_rate"]
+        assert rec["visual_grounded"]["refusal_rate"] == vis["groups"][g]["refusal_rate"]
+    md = (out / "case_rag_comparison.md").read_text(encoding="utf-8")
+    assert "text_only" in md and "visual_grounded" in md and "REFUSED_VISUAL_TEXT_CONFLICT" in md
+    assert "視覺衝突" in (out / "visual_grounded" / "case_rag_report.md").read_text(encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        case_rag.run_case_rag_comparison(tmp_path / "run", out)
+
+
+def test_case_rag_knn_consensus_and_visual_floor_with_a_feature_file(native_lora_run, tmp_path):
+    rows, _, _ = _run_with_probe(native_lora_run, tmp_path / "run", flip_first=False)
+    ids = [r["sample_id"] for r in rows]
+    feats = np.random.default_rng(0).normal(size=(len(ids), 8))
+    np.savez(tmp_path / "feats.npz", sample_id=np.array(ids), feature=feats)
+    rep = run_case_rag(tmp_path / "run", tmp_path / "knn", mode="visual_grounded", visual_source="knn",
+                       features=tmp_path / "feats.npz", min_visual_sim=-0.99, visual_k=3)
+    assert rep["params"]["visual_k"] == 3 and rep["params"]["features"] == "feats.npz"
+    assert rep["provenance"]["features_sha256"] == sha256_file(tmp_path / "feats.npz")
+    bank = HistoricalCaseBank.from_records(
+        [{"sample_id": r["sample_id"], "category": r["category"], "label": r["label"], "caption": r["reference"]}
+         for r in rows], native_lora_run[0].eval.keywords, features=dict(zip(ids, feats)))
+    for r, feat in zip(rep["results"], feats):
+        assert r["visual_check"]["visual_source"] == "knn_top3"
+        assert r["visual_check"]["visual_consensus_label"] == bank.visual_consensus(feat, r["category"], 3,
+                                                                                    [r["sample_id"]])
+        if r["status"] == STATUS_MATCH:
+            assert r["visual_check"]["max_same_label_cosine"] >= -0.99
+    np.savez(tmp_path / "short.npz", sample_id=np.array(ids[1:]), feature=feats[1:])
+    with pytest.raises(AssertionError, match="misses 1"):
+        run_case_rag(tmp_path / "run", tmp_path / "short", mode="visual_grounded", visual_source="knn",
+                     features=tmp_path / "short.npz")
+    np.savez(tmp_path / "bad.npz", sample_id=np.array(ids), feature=feats, extra=feats)
+    with pytest.raises(ValueError, match="exactly the arrays"):
+        run_case_rag(tmp_path / "run", tmp_path / "bad", mode="visual_grounded", visual_source="knn",
+                     features=tmp_path / "bad.npz")
+
+
+def test_visual_grounded_mode_refuses_missing_or_inconsistent_inputs(native_lora_run, tmp_path):
+    _, root, _, _ = native_lora_run
+    with pytest.raises(ValueError, match="probe_predictions.jsonl artifact"):
+        run_case_rag(root / "out", tmp_path / "a", mode="visual_grounded")  # native runs have no probe
+    with pytest.raises(ValueError, match="need features"):
+        run_case_rag(root / "out", tmp_path / "b", mode="visual_grounded", visual_source="knn")
+    with pytest.raises(ValueError, match="belong to mode=visual_grounded"):
+        run_case_rag(root / "out", tmp_path / "c", min_visual_sim=0.5)
+    with pytest.raises(ValueError, match="mode must be one of"):
+        run_case_rag(root / "out", tmp_path / "d", mode="both")
+    rows, _, _ = _run_with_probe(native_lora_run, tmp_path / "run", flip_first=False)
+    lines = (tmp_path / "run" / "probe_predictions.jsonl").read_text(encoding="utf-8").splitlines()
+    first = json.loads(lines[0])
+    lines[0] = json.dumps({**first, "label": next(r["label"] for r in rows if r["label"] != first["label"])})
+    _write_probe(tmp_path / "run", lines)
+    with pytest.raises(AssertionError, match="disagrees with predictions.jsonl on the GT"):
+        run_case_rag(tmp_path / "run", tmp_path / "e", mode="visual_grounded")
+    _write_probe(tmp_path / "run", lines[1:])
+    with pytest.raises(AssertionError, match="misses 1 query images"):
+        run_case_rag(tmp_path / "run", tmp_path / "f", mode="visual_grounded")

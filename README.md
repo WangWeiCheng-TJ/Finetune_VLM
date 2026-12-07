@@ -2,13 +2,31 @@
 
 把預訓練DINOv2的patch特徵經一顆可訓練的2層MLP接進凍結的Qwen2.5-1.5B，在MMAD的DS-MVTec子集上回答缺陷類型、位置與外觀，並用三組診斷器定位卡在哪一段：Norm/Cosine坍縮、Image-Swap敏感度、DINOv2 linear probe上界。
 
+## 16組實測的核心演進
+
+同一個切分(DS-MVTec 1669張、15類、依source image分組，test 302張)、同一組題目，16個通過`verify_manifest`的run裡挑出決定方向的5步：
+
+| 步驟 | run | 改了什麼 | 分類Macro-F1 | 其他讀數 |
+| :--- | :--- | :--- | ---: | :--- |
+| 起點 | `stitch_dinov2_mlp_qwen` | 2層MLP、256個視覺token、凍結LLM | 0.166 | swap ΔNLL 0.020、ROUGE-L 0.408 |
+| 反例 | `stitch_dinov2_resampler_lora` | Resampler沒先對齊就開LLM-LoRA | 0.146 | swap ΔNLL 0.008，LLM不看圖 |
+| 換接法 | `stitch_dinov2_resampler` | 64-query Cross-Attention Resampler | 0.328 | swap ΔNLL 0.382、跨圖cosine 0.948 |
+| 先對齊 | `stitch_dinov2_resampler_hires518_2stage` | 518px + 兩階段對齊，LLM凍結 | 0.567 | p(good) AUROC 0.986、MCQ 0.831 |
+| 冠軍 | `stitch_dinov2_resampler_2stage_lora` | 224px兩階段對齊後才開LLM-LoRA | 0.641 | Acc 0.719、MCQ 0.881、ROUGE-L 0.654 |
+| 參考上界 | `baseline_dinov2_linear_probe` | 同一顆凍結DINOv2接ridge probe | 0.765 | 86類、不給類別 |
+
+順序比模組重要：同一顆Resampler，未對齊就開LoRA掉到0.146，先對齊再開到0.641。16組全部只有seed 0，冠軍對518px凍結版的paired bootstrap區間約[0.016, 0.128]，0.05左右的差距排不出名次；封閉類別上VLM仍輸一層linear。完整16組見`docs/executive_summary_tsmc.md`第2節，總表由第5節的`colab/compare_sessions.py`產生。
+
+## 文件導覽
+
 - 文獻與動機：`docs/literature_review.md`
 - 1頁規格(含最簡Baseline、反面證據、Kill Shot)：`docs/research_brief.md`
 - 架構、Tensor shape契約與判讀規則：`.staging/design_brief.md`
 - Wave 3全量10組結果、三個發現、Wave 4兩階段對齊與Wave 5 LLM-LoRA消融的設計動機：`docs/wave3_results_analysis.md`
 - Wave 6未見瑕疵類型的漏檢與解釋測試(事先鎖定的held-out清單、四種判定器、5條裁決準則)：`docs/wave6_unseen_protocol.md`
 - Gemini與Claude三輪對攻(Round 1主張、Round 2逐題重算、Round 3反擊)、產線架構共識與Wave 6.5設計(E = VLM OR probe、val溫度校正、logical未見、3-shot新瑕疵導入)及現有run的校正數字：`docs/tsmc_vlm_debate_report.md`
-- 2頁執行總結(16組演進、兩個教訓、Wave 6/6.5/7與產線分工、Case-RAG實跑數字)：`docs/executive_summary_tsmc.md`
+- 執行總結(16組演進、兩個教訓、Wave 6/6.5/7與產線分工、Case-RAG實跑數字、Wave 8 text_only vs visual_grounded拒答對照)：`docs/executive_summary_tsmc.md`
+- 重現指令：第7節；發佈前檢查：第8節
 
 ## 1. 本地跑測試
 
@@ -41,7 +59,7 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。接著跑`colab/compare_sessions.py`寫出`<session>/comparison/`。
 8. 整個session(含圖)壓成`runs/<session>.zip`存回Drive。
 
-`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑2組LLM-LoRA；`RUN_WAVE6=True`另跑2組未見瑕疵漏檢測試(`WAVE6_SEEDS = [0, 1, 2]`時seed 1、2各開一個session，最後合併判讀準則5)；`RUN_WAVE6_5=True`另跑logical未見與3-shot導入；`RUN_WAVE7=True`另跑原生Qwen2.5-VL-3B + LoRA公平對照組(native_vlm沒有tiny backend，不進toy preflight)。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
+`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑3組LLM-LoRA(224px與518px兩階段各一組、單階段一組)；`RUN_WAVE6=True`另跑2組未見瑕疵漏檢測試(`WAVE6_SEEDS = [0, 1, 2]`時seed 1、2各開一個session，最後合併判讀準則5)；`RUN_WAVE6_5=True`另跑logical未見與3-shot導入；`RUN_WAVE7=True`另跑原生Qwen2.5-VL-3B + LoRA公平對照組(native_vlm沒有tiny backend，不進toy preflight)。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
 
 ## 4. 拉回與報告
 
@@ -81,6 +99,45 @@ D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<ses
 
 讀一個通過`verify_manifest`的run：classify題給預測標籤與信心(選項字母機率)，caption題給受控詞表內的位置詞與型態詞，對同類別的歷史瑕疵case檢索。判正常就不檢索；最高分低於`--min-score`或同類別沒有case，就回`INSUFFICIENT_EVIDENCE_MANUAL_REVIEW`且不附任何case。預設`--bank-source eval_loo`用eval split自己的GT caption當歷史紀錄並排除自己；有原始資料時改`--bank-source train_split --data-dir <DIR> --local-mirror <MIRROR>`，只用train split。輸出`case_rag_report.json`(來源SHA256、參數、各群組命中率與拒答率、逐張結果)與`case_rag_report.md`。
 
+Wave 8在這道閘門前加上視覺一致性檢查。VLM判錯類型時caption會跟著錯，文字屬性照樣檢索到錯誤類型的case，純文字閘門擋不住這種自洽的錯誤。`--mode visual_grounded`拿一個不經過VLM文字的凍結視覺讀法跟VLM的預測標籤比對，不一致就回`REFUSED_VISUAL_TEXT_CONFLICT`，附VLM預測與視覺讀法兩邊的證據，不附任何case。視覺讀法預設是run自己的`probe_predictions.jsonl`(train split上擬合的DINOv2 ridge probe，GT必須與`predictions.jsonl`一致)；`--visual-source knn --features <NPZ>`改用同類別歷史case的top-k視覺鄰居多數票。給了`--features`還能加`--min-visual-sim`：查詢圖與預測標籤的歷史case最高cosine低於門檻，就回`INSUFFICIENT_EVIDENCE_MANUAL_REVIEW`。不加這些參數時答案與Wave 7完全相同。
+
+```powershell
+D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/20261206-063945-full/stitch_dinov2_resampler_2stage_lora__bf16 --out-dir results/case_rag_v2_demo --mode compare
+```
+
+`--mode compare`把兩種模式分別寫進`text_only/`與`visual_grounded/`，另寫`case_rag_comparison.json`/`.md`。冠軍run的302張test圖：
+
+| 群組 | N | text_only拒答 | visual_grounded拒答 |
+| :--- | ---: | ---: | ---: |
+| 瑕疵類型判錯 | 70 | 1.4%(1張) | 77.1%(54張) |
+| 正常圖誤報 | 6 | 0%(0張) | 83.3%(5張) |
+| 分類正確的瑕疵 | 140 | 5.0%(7張) | 20.7%(29張) |
+
+代價是分類正確的瑕疵多了22張因probe讀錯而送人工複檢。判錯類型剩下的16張，probe與VLM錯成同一個類別，兩個讀法一致時這道閘門一樣擋不住。
+
+## 7. Wave 6/6.5/7/8重現指令
+
+Wave 6～7的GPU run都從`colab/run_colab_gpu.ipynb`開關，跑完照第4節拉回；Wave 8只讀已完成的run，在本機CPU上跑。
+
+```powershell
+# Wave 6：RUN_WAVE6=True(WAVE6_SEEDS = [0, 1, 2])，拉回3個seed的session後合併判讀準則5
+D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval aggregate --reports <seed0>/unseen_report.json <seed1>/unseen_report.json <seed2>/unseen_report.json --out rule5.json
+# Wave 6.5：RUN_WAVE6_5=True；已完成的stitch run另可只用val重算溫度校正
+D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval calibrate --run-dir results/<session>/<run> --out cal.json
+# Wave 7：RUN_WAVE7=True跑原生VLM + LoRA；Case-RAG純文字閘門
+D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<session>/<run> --out-dir results/case_rag_demo
+# Wave 8：同一個run的text_only vs visual_grounded對照(需要probe_predictions.jsonl，Wave 5之後的stitch run都有)
+D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<session>/<run> --out-dir results/case_rag_v2_demo --mode compare
+```
+
+## 8. 發佈前檢查
+
+```powershell
+D:\Program\envs\pytorch\python.exe scripts/verify_release.py
+```
+
+只讀不寫，印出JSON摘要，全部通過exit 0、否則exit 1。檢查4項：`configs/*.yaml`都通過`load_config`、每個overlay至少能疊上一個config；`README.md`與`docs/*.md`中英之間沒有空格、沒有禁用詞；`src/`與`configs/`沒有寫死本機絕對路徑；`colab/pack_for_colab.py`打包的內容涵蓋所有`src.*`/`colab.*` import與被引用的config，且每個`configs/*.yaml`都能從notebook或`colab_runner.py`跑到。
+
 ## Config與overlay
 
 | 檔案 | 內容 |
@@ -101,6 +158,7 @@ D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<ses
 | `configs/stitch_dual_siglip_dinov2_resampler_2stage.yaml` | Wave 4：SigLIP + DINOv2沿channel串接成`[B, 256, 1536]` → 64-token Resampler + 兩階段對齊 |
 | `configs/stitch_dinov2_resampler_lora.yaml` | Wave 5：Resampler + LLM-LoRA(`q_proj`/`v_proj`，r=8、alpha=16、LR 1e-4)，其餘與`stitch_dinov2_resampler.yaml`相同 |
 | `configs/stitch_dinov2_resampler_2stage_lora.yaml` | Wave 5：兩階段Resampler + LLM-LoRA，Stage 1只訓Resampler，Stage 2才一起訓LoRA |
+| `configs/stitch_dinov2_resampler_hires518_2stage_lora.yaml` | Wave 5：與`stitch_dinov2_resampler_hires518_2stage.yaml`只差`llm.lora` |
 | `configs/unseen_dinov2_resampler_hires518_2stage.yaml` | Wave 6：518px兩階段Resampler(凍結LLM) + `split.holdout_defects`(每類抽1種瑕疵只放test) + `unseen_eval` |
 | `configs/unseen_dinov2_resampler_hires518_2stage_lora.yaml` | Wave 6：同上加LLM-LoRA，看LoRA的高信心會不會變成未見瑕疵上的漏檢 |
 | `configs/unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml` | Wave 6.5：同上，held-out改成`mode: explicit`的6種logical anomaly(`cable_swap`、`missing_cable`、`missing_wire`、兩種`faulty_imprint`、`misplaced`) |
