@@ -2,9 +2,9 @@
 
 把預訓練DINOv2的patch特徵經一顆可訓練的2層MLP接進凍結的Qwen2.5-1.5B，在MMAD的DS-MVTec子集上回答缺陷類型、位置與外觀，並用三組診斷器定位卡在哪一段：Norm/Cosine坍縮、Image-Swap敏感度、DINOv2 linear probe上界。
 
-## 16組實測的核心演進
+## 21組實測的核心演進
 
-同一個切分(DS-MVTec 1669張、15類、依source image分組，test 302張)、同一組題目，16個通過`verify_manifest`的run裡挑出決定方向的5步：
+同一份資料(DS-MVTec 1669張、15類、依source image分組；封閉類別run的test 302張)、同一組題目，21個通過`verify_manifest`的GPU run(16組封閉類別、4組Wave 6/6.5 held-out、1組Wave 7原生VLM + LoRA)裡挑出決定方向的步驟：
 
 | 步驟 | run | 改了什麼 | 分類Macro-F1 | 其他讀數 |
 | :--- | :--- | :--- | ---: | :--- |
@@ -13,9 +13,77 @@
 | 換接法 | `stitch_dinov2_resampler` | 64-query Cross-Attention Resampler | 0.328 | swap ΔNLL 0.382、跨圖cosine 0.948 |
 | 先對齊 | `stitch_dinov2_resampler_hires518_2stage` | 518px + 兩階段對齊，LLM凍結 | 0.567 | p(good) AUROC 0.986、MCQ 0.831 |
 | 冠軍 | `stitch_dinov2_resampler_2stage_lora` | 224px兩階段對齊後才開LLM-LoRA | 0.641 | Acc 0.719、MCQ 0.881、ROUGE-L 0.654 |
+| 公平對照 | `baseline_native_vlm_lora` | 原生Qwen2.5-VL-3B，語言端LoRA r8、2 epochs | 0.404 | Acc 0.503、MCQ 0.855、ROUGE-L 0.559 |
 | 參考上界 | `baseline_dinov2_linear_probe` | 同一顆凍結DINOv2接ridge probe | 0.765 | 86類、不給類別 |
 
-順序比模組重要：同一顆Resampler，未對齊就開LoRA掉到0.146，先對齊再開到0.641。16組全部只有seed 0，冠軍對518px凍結版的paired bootstrap區間約[0.016, 0.128]，0.05左右的差距排不出名次；封閉類別上VLM仍輸一層linear。完整16組見`docs/executive_summary_tsmc.md`第2節，總表由第5節的`colab/compare_sessions.py`產生。
+順序比模組重要：同一顆Resampler，未對齊就開LoRA掉到0.146，先對齊再開到0.641。1.5B拼接冠軍的Macro-F1是0.641，同切分、同樣本、LM loss同樣訓練2 epochs的3B原生Qwen2.5-VL + LoRA是0.404(zero-shot是0.155)；MCQ只差0.026(0.881 vs 0.855)。冠軍在這2 epochs之前另有10 epochs只訓Resampler的Stage 1，原生VLM的視覺端與merger已經預訓練過、全程凍結。全部只有seed 0，冠軍對518px凍結版的paired bootstrap區間約[0.016, 0.128]，0.05左右的差距排不出名次；0.641是十幾種拼接設定在同一個test上挑出的最大值，原生LoRA只有一組設定，兩者之間的0.237也帶著這個選擇偏差。封閉類別上VLM仍輸一層linear。
+
+![stitched vs native](results/all_21_runs_comparison/stitched_vs_native_lora.png)
+
+圖由`scripts/plot_wave_summary.py`產生(`results/`不進repo，圖在本機重畫)。
+
+### 21組總表
+
+由`colab/compare_sessions.py`寫出的`results/all_21_runs_comparison/combined_leaderboard.md`摘錄，依分類Macro-F1排序：
+
+| # | run | 接法 | N(test圖) | 分類Macro-F1 | 分類Acc | 異常判定Acc | MCQ Acc | ROUGE-L |
+| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | `baseline_dinov2_linear_probe__bf16` | frozen-feature ridge probe | 302 | 0.765 | 0.811 | - | - | - |
+| 2 | `stitch_dinov2_resampler_2stage_lora__bf16` | cross_attn_resampler + 2-stage + LLM-LoRA r8 q_proj/v_proj | 302 | 0.641 | 0.719 | 0.950 | 0.881 | 0.654 |
+| 3 | `unseen_logical_dinov2_resampler_hires518_2stage_lora` | cross_attn_resampler + 2-stage + LLM-LoRA r8 q_proj/v_proj | 372 | 0.631 | 0.575 | 0.903 | 0.821 | 0.616 |
+| 4 | `stitch_dinov2_resampler_hires518_2stage__bf16` | cross_attn_resampler + 2-stage | 302 | 0.567 | 0.649 | 0.950 | 0.831 | 0.585 |
+| 5 | `fewshot3_dinov2_resampler_hires518_2stage_lora` | cross_attn_resampler + 2-stage + LLM-LoRA r8 q_proj/v_proj | 471 | 0.566 | 0.569 | 0.953 | 0.849 | 0.605 |
+| 6 | `stitch_dinov2_resampler_2stage__bf16` | cross_attn_resampler + 2-stage | 302 | 0.475 | 0.543 | 0.871 | 0.768 | 0.466 |
+| 7 | `unseen_dinov2_resampler_hires518_2stage` | cross_attn_resampler + 2-stage | 513 | 0.443 | 0.359 | 0.943 | 0.767 | 0.439 |
+| 8 | `baseline_native_vlm_lora` | native Qwen/Qwen2.5-VL-3B-Instruct + LoRA r8 q_proj/v_proj | 302 | 0.404 | 0.503 | 0.838 | 0.855 | 0.559 |
+| 9 | `stitch_dinov2_resampler__bf16` | cross_attn_resampler | 302 | 0.328 | 0.444 | 0.901 | 0.812 | 0.573 |
+| 10 | `stitch_dinov2_resampler_hires518_2stage_lora` | cross_attn_resampler + 2-stage + LLM-LoRA r8 q_proj/v_proj | 302 | 0.309 | 0.421 | 0.907 | 0.837 | 0.585 |
+| 11 | `unseen_dinov2_resampler_hires518_2stage_lora` | cross_attn_resampler + 2-stage + LLM-LoRA r8 q_proj/v_proj | 513 | 0.257 | 0.228 | 0.828 | 0.771 | 0.484 |
+| 12 | `stitch_dual_siglip_dinov2_resampler_2stage__bf16` | cross_attn_resampler + channel_concat_resampler (siglip + dinov2) + 2-stage | 302 | 0.242 | 0.305 | 0.758 | 0.772 | 0.462 |
+| 13 | `stitch_dinov2_mlp_normgate__bf16` | mlp2 + rmsnorm_gate | 302 | 0.185 | 0.285 | 0.685 | 0.642 | 0.225 |
+| 14 | `stitch_dual_eagle_style_seq__bf16` | mlp2 + sequence_concat_mlp (siglip + dinov2) | 302 | 0.176 | 0.278 | 0.666 | 0.796 | 0.554 |
+| 15 | `stitch_dual_siglip_dinov2_concat__bf16` | mlp2 + channel_concat_mlp (siglip + dinov2) | 302 | 0.168 | 0.275 | 0.722 | 0.762 | 0.557 |
+| 16 | `stitch_dinov2_pixelshuffle_hires__bf16` | pixel_shuffle_mlp | 302 | 0.168 | 0.278 | 0.666 | 0.768 | 0.544 |
+| 17 | `stitch_dinov2_mlp_qwen__bf16` | mlp2 | 302 | 0.166 | 0.228 | 0.699 | 0.670 | 0.408 |
+| 18 | `stitch_dinov2_linear_ablation__bf16` | linear | 302 | 0.155 | 0.242 | 0.702 | 0.612 | 0.261 |
+| 19 | `baseline_native_vlm_zero__bf16` | native Qwen/Qwen2.5-VL-3B-Instruct | 302 | 0.155 | 0.245 | 0.748 | 0.699 | 0.154 |
+| 20 | `stitch_dinov2_resampler_lora__bf16` | cross_attn_resampler + LLM-LoRA r8 q_proj/v_proj | 302 | 0.146 | 0.275 | 0.626 | 0.801 | 0.456 |
+| 21 | `sanity_permuted_captions__bf16` | mlp2 + sanity: permuted_captions | 302 | 0.120 | 0.205 | 0.599 | 0.715 | 0.316 |
+
+#3、#5、#7、#11是held-out run：test集是372~513張、classify選項只有已見標籤，Macro-F1不能和302張那組直接比。Wave 3的10組在L4、bf16上跑；Wave 4/5的5組在A100、bf16上跑；`stitch_dinov2_resampler_hires518_2stage_lora`與Wave 6/6.5/7的5組在T4、fp16上跑(後5組的bundle commit `ad26c60`)。
+
+### Wave 6/6.5未見瑕疵漏檢與3-shot導入
+
+門檻只在val正常圖上依10%誤報預算鎖定，test只讀。未見瑕疵漏檢率與test正常圖誤報率(83張正常圖)：
+
+| run | 未見瑕疵 | A：VLM | B：probe | C：kNN | D：A OR C | E：A OR B | D誤報 | E誤報 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `unseen_frozen`(凍結LLM) | 256 | 5.1% | 3.5% | 10.9% | 0.4% | 0.8% | 18.1% | 13.3% |
+| `unseen_lora`(加LoRA) | 256 | 28.9% | 3.5% | 10.9% | 3.1% | 2.0% | 22.9% | 18.1% |
+| `unseen_logical`(6種logical) | 85 | 27.1% | 7.1% | 21.2% | 15.3% | 3.5% | 21.7% | 19.3% |
+| `fewshot3`(各3個group進train) | 214 | 0.9% | 0.5% | 11.7% | 0.0% | 0.0% | 25.3% | 22.9% |
+
+LoRA讓VLM在瑕疵圖上過度自信：凍結LLM時A只漏5.1%，開LoRA後漏28.9%(準則1成立，McNemar p=6.7e-7)。logical anomaly上E比D少漏10張(p=0.002)，級聯的另一半改用probe。準則3四個run都不成立，D與E的誤報都超過預算。3-shot導入時probe在新類型上的recall 0.411不低於VLM的0.360，新瑕疵走分類器。逐項數字、溫度校正與5條準則的裁決見`docs/wave6_unseen_protocol.md`的「實測結果(GPU實跑)」。
+
+![unseen escapes](results/all_21_runs_comparison/unseen_escape_summary.png)
+
+### Visual-Grounded Case-RAG多run評測
+
+`scripts/eval_case_rag_suite.py`把`src/engine/case_rag.py`原封不動套到20個有`predictions.jsonl`的run，有`probe_predictions.jsonl`的7個run另跑`visual_grounded`。拒答Precision/Recall/F1只算進到閘門(VLM判成瑕疵)的圖，正類是「VLM標籤 != GT標籤」：
+
+| run | 判錯類型N | 判錯類型拒答(text→visual) | 正確類型命中(text→visual) | 拒答F1(text→visual) |
+| :--- | ---: | ---: | ---: | ---: |
+| `stitch_dinov2_resampler_2stage_lora__bf16` | 70 | 1.4%→77.1% | 95.0%→79.3% | 0.024→0.720 |
+| `stitch_dinov2_resampler_lora__bf16` | 106 | 29.2%→95.3% | 53.1%→37.5% | 0.470→0.914 |
+| `stitch_dinov2_resampler_hires518_2stage_lora` | 147 | 8.8%→95.2% | 95.1%→72.1% | 0.278→0.929 |
+| `unseen_dinov2_resampler_hires518_2stage` | 300 | 24.3%→74.3% | 74.3%→65.7% | 0.373→0.801 |
+| `unseen_dinov2_resampler_hires518_2stage_lora` | 308 | 9.4%→81.2% | 91.4%→81.0% | 0.254→0.888 |
+| `unseen_logical_dinov2_resampler_hires518_2stage_lora` | 122 | 1.6%→73.8% | 97.8%→81.5% | 0.031→0.767 |
+| `fewshot3_dinov2_resampler_hires518_2stage_lora` | 181 | 1.7%→69.6% | 96.9%→74.2% | 0.050→0.720 |
+| `stitch_dinov2_resampler_hires518_2stage__bf16`(無probe) | 91 | 9.9% | 94.9% | 0.211 |
+| `baseline_native_vlm_lora`(無probe) | 101 | 13.9% | 84.5% | 0.325 |
+
+純文字閘門的拒答F1在7個有probe的run都不超過0.470，加上視覺衝突檢查後是0.720~0.929；代價是分類正確的瑕疵有8.6~23.0個百分點改送人工複檢。未見瑕疵進到閘門後，純文字閘門只拒答1.4%~23.8%，其餘大多檢索到已見類型的錯誤SOP；visual_grounded拒答52.4%~74.7%。完整表格在`results/all_21_runs_comparison/case_rag_suite.md`，指令見第6節。
 
 ## 文件導覽
 
@@ -23,9 +91,9 @@
 - 1頁規格(含最簡Baseline、反面證據、Kill Shot)：`docs/research_brief.md`
 - 架構、Tensor shape契約與判讀規則：`.staging/design_brief.md`
 - Wave 3全量10組結果、三個發現、Wave 4兩階段對齊與Wave 5 LLM-LoRA消融的設計動機：`docs/wave3_results_analysis.md`
-- Wave 6未見瑕疵類型的漏檢與解釋測試(事先鎖定的held-out清單、四種判定器、5條裁決準則)：`docs/wave6_unseen_protocol.md`
+- Wave 6未見瑕疵類型的漏檢與解釋測試(事先鎖定的held-out清單、四種判定器、5條裁決準則)與4個held-out run的GPU實測：`docs/wave6_unseen_protocol.md`
 - Gemini與Claude三輪對攻(Round 1主張、Round 2逐題重算、Round 3反擊)、產線架構共識與Wave 6.5設計(E = VLM OR probe、val溫度校正、logical未見、3-shot新瑕疵導入)及現有run的校正數字：`docs/tsmc_vlm_debate_report.md`
-- 執行總結(16組演進、兩個教訓、Wave 6/6.5/7與產線分工、Case-RAG實跑數字、Wave 8 text_only vs visual_grounded拒答對照)：`docs/executive_summary_tsmc.md`
+- 執行總結(21組演進、兩個教訓、Wave 6/6.5/7與產線分工、Wave 6/6.5/7的GPU實測、Case-RAG實跑數字、Wave 8 text_only vs visual_grounded拒答對照、Wave 9多run Case-RAG評測)：`docs/executive_summary_tsmc.md`
 - 重現指令：第7節；發佈前檢查：第8節
 
 ## 1. 本地跑測試
@@ -115,9 +183,17 @@ D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/2026
 
 代價是分類正確的瑕疵多了22張因probe讀錯而送人工複檢。判錯類型剩下的16張，probe與VLM錯成同一個類別，兩個讀法一致時這道閘門一樣擋不住。
 
-## 7. Wave 6/6.5/7/8重現指令
+Wave 9把同一個閘門套到`results/`底下每個完成的run：
 
-Wave 6～7的GPU run都從`colab/run_colab_gpu.ipynb`開關，跑完照第4節拉回；Wave 8只讀已完成的run，在本機CPU上跑。
+```powershell
+D:\Program\envs\pytorch\python.exe scripts/eval_case_rag_suite.py --results-root results --out-dir results/all_21_runs_comparison
+```
+
+找出每個帶`predictions.jsonl`與`run_manifest.json`的`<session>/<run>/`；沒通過`verify_manifest`的run整個跳過並列出原因。每個run用`case_rag.run_case_rag`(`eval_loo`、`min_score=0.35`、`top_k=3`)跑`text_only`，manifest有`probe_predictions`的run另跑`visual_grounded`。每種模式報：分類正確的瑕疵命中率(`n_defect_correct_match_rate`)、判錯類型拒答率(`n_defect_wrong_refusal_rate`)、正常圖誤報拒答率、held-out run的未見瑕疵拒答率(`n_unseen_defect_refusal_rate`，held-out清單取自manifest的`data.holdout`並與`unseen_report.json`核對)與檢索到已見類型case的比例，以及拒答Precision/Recall/F1。漏檢的瑕疵不進閘門，另列張數，不算閘門的false negative。`eval_loo`的歷史case也含同一種held-out類型的其他test圖，只有已見類型的歷史候選更少、最高分只降不升，所以未見拒答率是下限。輸出`case_rag_suite.json`、`case_rag_suite.md`與`case_rag_suite/<session>__<run>/`底下各run的報告；`--require`列出的run沒被評到就在寫完輸出後報錯。
+
+## 7. Wave 6/6.5/7/8/9重現指令
+
+Wave 6～7的GPU run都從`colab/run_colab_gpu.ipynb`開關，跑完照第4節拉回；Wave 8與Wave 9只讀已完成的run，在本機CPU上跑。
 
 ```powershell
 # Wave 6：RUN_WAVE6=True(WAVE6_SEEDS = [0, 1, 2])，拉回3個seed的session後合併判讀準則5
@@ -128,7 +204,13 @@ D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval calibrate --run-dir
 D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<session>/<run> --out-dir results/case_rag_demo
 # Wave 8：同一個run的text_only vs visual_grounded對照(需要probe_predictions.jsonl，Wave 5之後的stitch run都有)
 D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<session>/<run> --out-dir results/case_rag_v2_demo --mode compare
+# Wave 9：21組總表(第5節)、多run Case-RAG評測、兩張總結圖
+D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/20261201-071440-full results/20261206-053428-full results/20261206-063945-full results/20261206-140023-hires518-2stage-lora results/20261207-155015-w6_unseen_frozen results/20261207-163347-w6_unseen_lora results/20261207-171835-w6_unseen_logical results/20261207-180548-w6_fewshot3 results/20261207-185142-w7_native_vlm_lora --out-dir results/all_21_runs_comparison
+D:\Program\envs\pytorch\python.exe scripts/eval_case_rag_suite.py
+D:\Program\envs\pytorch\python.exe scripts/plot_wave_summary.py
 ```
+
+`scripts/plot_wave_summary.py`讀`comparison_report.json`與4個held-out run的`unseen_report.json`，寫出兩張200 dpi的英文標籤圖：`stitched_vs_native_lora.png`(1.5B拼接的5步演進、3B原生Qwen2.5-VL的zero-shot與LoRA、DINOv2 probe上界，Macro-F1與異常判定Acc各一格)與`unseen_escape_summary.png`(4個held-out run × A~E五個判定器的未見漏檢率，附Clopper-Pearson 95%區間與每組未見張數N)。
 
 ## 8. 發佈前檢查
 

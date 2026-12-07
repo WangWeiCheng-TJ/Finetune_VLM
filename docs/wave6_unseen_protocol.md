@@ -152,3 +152,93 @@ D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval calibrate --run-dir
 ```
 
 Colab notebook開`RUN_WAVE6_5=True`；`WAVE6_SEEDS`同樣套用到這2組。
+
+## 實測結果(GPU實跑)
+
+4個held-out run在2026-12-07跑完(Tesla T4、fp16、seed 0、bundle commit `ad26c60`)，都通過`verify_manifest`。下面的數字全部取自各run的`unseen_report.json`，判讀只照第6節與第9節事先寫好的規則。
+
+| 簡稱 | run | held-out | test張數 | 未見瑕疵 | 已見瑕疵 | 正常圖 |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| unseen_frozen | `unseen_dinov2_resampler_hires518_2stage` | 第2.1節14種，凍結LLM | 513 | 256 | 174 | 83 |
+| unseen_lora | `unseen_dinov2_resampler_hires518_2stage_lora` | 第2.1節14種，加LLM-LoRA | 513 | 256 | 174 | 83 |
+| unseen_logical | `unseen_logical_dinov2_resampler_hires518_2stage_lora` | 第9.3節6種logical | 372 | 85 | 204 | 83 |
+| fewshot3 | `fewshot3_dinov2_resampler_hires518_2stage_lora` | 第2.1節14種，各3個group進train | 471 | 214 | 174 | 83 |
+
+門檻在val正常圖上鎖，A、B、C的val誤報都是8/83(9.6%)。
+
+### 未見瑕疵漏檢率
+
+| 判定器 | unseen_frozen | unseen_lora | unseen_logical | fewshot3 |
+| :--- | ---: | ---: | ---: | ---: |
+| A_vlm | 5.1%(13/256) | 28.9%(74/256) | 27.1%(23/85) | 0.9%(2/214) |
+| B_probe | 3.5%(9/256) | 3.5%(9/256) | 7.1%(6/85) | 0.5%(1/214) |
+| C_knn | 10.9%(28/256) | 10.9%(28/256) | 21.2%(18/85) | 11.7%(25/214) |
+| D_cascade(A OR C) | 0.4%(1/256) | 3.1%(8/256) | 15.3%(13/85) | 0.0%(0/214) |
+| E_vlm_or_probe(A OR B) | 0.8%(2/256) | 2.0%(5/256) | 3.5%(3/85) | 0.0%(0/214) |
+
+### 已見瑕疵漏檢率
+
+| 判定器 | unseen_frozen | unseen_lora | unseen_logical | fewshot3 |
+| :--- | ---: | ---: | ---: | ---: |
+| A_vlm | 4.0%(7/174) | 28.2%(49/174) | 1.5%(3/204) | 2.3%(4/174) |
+| B_probe | 2.3%(4/174) | 2.3%(4/174) | 1.0%(2/204) | 1.7%(3/174) |
+| C_knn | 12.1%(21/174) | 12.1%(21/174) | 9.8%(20/204) | 12.1%(21/174) |
+| D_cascade | 1.7%(3/174) | 4.0%(7/174) | 1.0%(2/204) | 1.7%(3/174) |
+| E_vlm_or_probe | 2.3%(4/174) | 1.7%(3/174) | 0.5%(1/204) | 0.0%(0/174) |
+
+### test正常圖誤報率
+
+| 判定器 | unseen_frozen | unseen_lora | unseen_logical | fewshot3 |
+| :--- | ---: | ---: | ---: | ---: |
+| A_vlm | 9.6%(8/83) | 14.5%(12/83) | 13.3%(11/83) | 16.9%(14/83) |
+| B_probe | 4.8%(4/83) | 4.8%(4/83) | 9.6%(8/83) | 9.6%(8/83) |
+| C_knn | 9.6%(8/83) | 9.6%(8/83) | 9.6%(8/83) | 9.6%(8/83) |
+| D_cascade | 18.1%(15/83) | 22.9%(19/83) | 21.7%(18/83) | 25.3%(21/83) |
+| E_vlm_or_probe | 13.3%(11/83) | 18.1%(15/83) | 19.3%(16/83) | 22.9%(19/83) |
+
+B與C不讀VLM，unseen_frozen與unseen_lora的held-out清單與test影像相同，所以兩個run的B、C數字一模一樣。
+
+### exact McNemar
+
+| | unseen_frozen | unseen_lora | unseen_logical | fewshot3 |
+| :--- | :--- | :--- | :--- | :--- |
+| A vs C，未見 | A獨攔27、C獨攔12，p=0.024 | A獨攔20、C獨攔66，p=6.7e-7 | A獨攔5、C獨攔10，p=0.302 | A獨攔25、C獨攔2，p=5.6e-6 |
+| D vs E，未見 | D獨攔2、E獨攔1，p=1.000 | D獨攔5、E獨攔8，p=0.581 | D獨攔0、E獨攔10，p=0.002 | 都是0，p=1.000 |
+| D vs E，已見 | D獨攔2、E獨攔1，p=1.000 | D獨攔1、E獨攔5，p=0.219 | D獨攔0、E獨攔1，p=1.000 | D獨攔0、E獨攔3，p=0.250 |
+
+### 只用val擬合的溫度校正
+
+| | unseen_frozen | unseen_lora | unseen_logical | fewshot3 |
+| :--- | ---: | ---: | ---: | ---: |
+| T(val擬合) | 1.199 | 0.932 | 1.751 | 1.413 |
+| val ECE，校正前→後 | 0.050→0.046 | 0.039→0.033 | 0.114→0.040 | 0.049→0.053 |
+| test ECE，校正前→後 | 0.098→0.058 | 0.079→0.088 | 0.084→0.063 | 0.190→0.142 |
+| test p≥0.9答對/題數，前→後 | 119/127→109/115 | 24/25→31/32 | 157/168→108/113 | 175/227→142/169 |
+| test未見AUROC，前→後 | 0.9616→0.9613 | 0.8751→0.8765 | 0.8386→0.8418 | 0.9912→0.9909 |
+| 未見漏檢(val重鎖門檻)，前→後 | 13→13 | 74→71 | 23→23 | 2→2 |
+
+### 5條準則的裁決
+
+| 準則 | unseen_frozen | unseen_lora | unseen_logical | fewshot3 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1. C少漏且p<0.05 | 不成立(A 13、C 28) | 成立(A 74、C 28，p=6.7e-7) | 不成立(A 23、C 18，p=0.302) | 不成立(A 2、C 25) |
+| 2. A不多於C | 成立 | 不成立 | 不成立 | 成立 |
+| 3. D≤0.5×best且誤報增幅≤5pp | 不成立(D 1 vs best A 13，誤報+8.4pp) | 不成立(D 8 vs best C 28，誤報+13.3pp) | 不成立(D 13 vs best C 18，誤報+12.0pp) | 不成立(D 0 vs best A 2，誤報+8.4pp) |
+| 4. VLM型態詞recall不高於knn | 成立(0.209 vs 0.411，N=255) | 不成立(0.431 vs 0.410，N=248) | 不成立(0.532 vs 0.443，N=72) | 成立(0.678 vs 0.715，N=214) |
+| 5. seed間範圍 | `pending_multi_seed` | `pending_multi_seed` | `pending_multi_seed` | `pending_multi_seed` |
+
+### 照事先規則的讀法
+
+- 準則1與2隨LLM是否開LoRA翻轉：凍結LLM時A只漏13張、準則2成立；開了LoRA後A漏74張，已見瑕疵也漏49/174，準則1成立。LoRA讓VLM的p(good)在瑕疵圖上過度自信，A的未見AUROC從0.962掉到0.875。同一個切分只差`llm.lora`，偵測決策不能交給開了LoRA的VLM。
+- 準則3四個run都不成立。D把未見漏檢壓到0~13張，但test誤報比best多8.4~13.3個百分點，四個run都超過5pp的上限；unseen_logical另外連漏檢比例也沒過(13 > 0.5×18)。級聯照第3節的門檻不是現成的架構答案，要嘛重新分配誤報預算，要嘛接受更高的複檢量。
+- 準則4在凍結LLM與3-shot成立、在兩個LoRA的0-shot run不成立。VLM在unseen_lora與unseen_logical的型態詞recall略高於檢索基線(差0.021與0.089)，在unseen_frozen只有檢索基線的一半。單一seed下這個差距不足以把「LM for Explain」寫成結論，Wave 7之後的設計仍照Round 3的共識：VLM只輸出受控詞表屬性。
+- 準則5要3個seed，只跑了seed 0，四個run都沒有裁決。
+- 第9.1節D vs E：只有unseen_logical的未見瑕疵上E少漏且p<0.05(D漏13、E漏3，E獨攔10張，p=0.002)。照第9.3節的判讀，「patch級kNN對logical anomaly有結構性盲點」寫進架構：級聯的另一半改用probe(全域池化特徵)。其餘3個run的D、E無法區分。
+- 第9.2節溫度校正：unseen_frozen、unseen_logical與fewshot3的test ECE下降；unseen_lora的T<1、test ECE反而從0.079升到0.088。四個run的未見AUROC變動都小於0.005，unseen_lora的未見漏檢從74降到71，其餘不變。校正修的是回報的信心，攔截能力沒有改變，LoRA與凍結LLM的漏檢比較仍看AUROC與多seed。
+- 第9.4節3-shot導入：新類型上probe的Macro-F1 0.553、recall 0.411，VLM 0.444與0.360；兩者逐張對錯的McNemar是probe獨對37張、VLM獨對26張，p=0.207。probe的recall不低於VLM，新瑕疵導入走分類器(ADC)那條路，VLM維持描述的角色。
+
+### 這組數字的限制
+
+- 只有seed 0，準則5與所有成對差距都還沒有seed間變異可以對照。
+- unseen_logical只有85張未見瑕疵，A的未見漏檢率95%區間是[18.0%, 37.8%]，跟C的[13.1%, 31.4%]大幅重疊。
+- 誤報率的分母只有83張正常圖，1張就是1.2個百分點。

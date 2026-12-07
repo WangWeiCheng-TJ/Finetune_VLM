@@ -1,0 +1,42 @@
+You are working in d:\Github\Finetune_VLM (Windows PowerShell / Python at D:\Program\envs\pytorch\python.exe, ALWAYS set KMP_DUPLICATE_LIB_OK=TRUE when running pytest or torch).
+All 21 GPU runs are now completed, unpacked, verified, and aggregated in `results/all_21_runs_comparison/`.
+
+Execute **Wave 9: 21-Run Empirical Integration, Multi-Run Case-RAG Benchmark, Publication Charts & Final Docs**:
+
+1. **Multi-Run Visual-Grounded Case-RAG Benchmark (`scripts/eval_case_rag_suite.py`)**:
+   - Import and use our existing `src/engine/case_rag.py` (do not break its API or existing tests).
+   - Scan `results/` for completed runs containing `predictions.jsonl` (specifically including: `stitch_dinov2_resampler_2stage_lora__bf16`, `stitch_dinov2_resampler_hires518_2stage__bf16`, `unseen_dinov2_resampler_hires518_2stage`, `unseen_dinov2_resampler_hires518_2stage_lora`, `unseen_logical_dinov2_resampler_hires518_2stage_lora`, `fewshot3_dinov2_resampler_hires518_2stage_lora`, `baseline_native_vlm_lora`).
+   - Evaluate Case-RAG in BOTH modes where possible:
+     (a) text-only gate (`probe_predictions.jsonl` not passed), and
+     (b) visual-grounded conflict gate (when `probe_predictions.jsonl` exists in the run dir).
+   - For each run, compute and report:
+     - `n_defect_correct_match_rate` (when VLM predicts right defect type, how often Case-RAG matches an SOP instead of over-refusing),
+     - `n_defect_wrong_refusal_rate` (when VLM predicts wrong defect type, how often Case-RAG refuses),
+     - `n_unseen_defect_refusal_rate` (for Wave 6/6.5 unseen runs where ground-truth defect is held out from train, how often Case-RAG refuses instead of retrieving a wrong seen SOP — identify unseen defects from `unseen_report.json` or config `split.holdout_defects`),
+     - Refusal Precision, Recall, and F1 (treating "VLM prediction != ground-truth defect" as positive class for refusal).
+   - Save outputs to `results/all_21_runs_comparison/case_rag_suite.json` and `results/all_21_runs_comparison/case_rag_suite.md`.
+
+2. **Publication-Grade Summary Charts (`scripts/plot_wave_summary.py`)**:
+   - Read from `results/all_21_runs_comparison/comparison_report.json` and the 4 Wave 6/6.5 `unseen_report.json` files under `results/20261207-*/`.
+   - Generate two clean, high-DPI (200 dpi) matplotlib charts (English labels to avoid CJK font issues on Windows):
+     1. `results/all_21_runs_comparison/stitched_vs_native_lora.png`: Comparing 1.5B stitched progression (MLP 2-layer, 1-stage Resampler, 1-stage Resampler+LoRA collapse, 2-stage Frozen 518px, 2-stage LoRA 224px) vs 3B Native Qwen2.5-VL (Zero-Shot and Fair 2-Epoch LoRA) vs DINOv2 Linear Probe ceiling (Macro-F1 & Anomaly Acc).
+     2. `results/all_21_runs_comparison/unseen_escape_summary.png`: Grouped bar chart of unseen-defect miss rates for detectors `A_vlm`, `B_probe`, `C_knn`, `D_cascade`, `E_vlm_or_probe` across all 4 Wave 6/6.5 runs (`unseen_frozen`, `unseen_lora`, `unseen_logical`, `fewshot3`).
+
+3. **Update Docs with Verified 21-Run & Wave 6/6.5/7/8 Real GPU Numbers**:
+   - Read `results/all_21_runs_comparison/combined_leaderboard.md`, the 4 `results/20261207-*/**/unseen_report.json` files, `results/20261207-185142-w7_native_vlm_lora/results_summary.md`, and your newly generated `case_rag_suite.md`.
+   - Update:
+     - `README.md`: Update to the full 21-run leaderboard, highlight Stitched 1.5B (`0.641`) vs Fine-Tuned Native 3B Qwen2.5-VL + LoRA (`0.404`), add the Wave 6/6.5 Unseen-Defect Escape + 3-Shot Onboarding table, and add the Visual-Grounded Case-RAG multi-run summary.
+     - `docs/executive_summary_tsmc.md`: Replace any pending-GPU placeholders with the exact verified GPU results from all 21 runs + Wave 6/6.5 unseen/logical/fewshot3 + Wave 7 native VLM LoRA + Wave 8/9 Case-RAG suite.
+     - `docs/wave6_unseen_protocol.md`: Append a `## 實測結果(GPU實跑)` section containing the exact A/B/C/D/E unseen miss rates, seen miss rates, test FPRs, Val Temperature Scaling (`T`, ECE before/after), and Rules 1-5 verdicts across all 4 runs.
+   - STRICT WRITING STYLE RULES (enforced by tests and `verify_release.py`):
+     - NO space between Chinese characters and English letters/numbers (e.g. write `21個run`, `Macro-F1達0.641`, NOT `21 個 run`).
+     - NO banned AI words (no `值得注意的是`, `至關重要`, `無縫`, `顯著提升`, `delve`, `leverage`, etc.).
+     - Preserve all existing config files and historical Wave code intact. Do NOT modify any `configs/*.yaml` files.
+
+4. **Tests & Full Verification**:
+   - Add unit tests in `tests/test_case_rag_suite.py` testing `scripts/eval_case_rag_suite.py` and `scripts/plot_wave_summary.py` on small synthetic fixtures (using `tmp_path`).
+   - Run `scripts/eval_case_rag_suite.py` and `scripts/plot_wave_summary.py` on the real `results/` directory.
+   - Run the full pytest suite: `$env:KMP_DUPLICATE_LIB_OK="TRUE"; D:\Program\envs\pytorch\python.exe -m pytest` (must pass 100%, 0 warnings).
+   - Run `D:\Program\envs\pytorch\python.exe scripts/verify_release.py` (must exit 0 with `n_problems: 0`).
+   - Do NOT run `git commit` — leave the working tree ready for review.
+   - Reply with a concise summary of all files created/modified, exact Case-RAG suite metrics, pytest count, and `verify_release.py` status.
