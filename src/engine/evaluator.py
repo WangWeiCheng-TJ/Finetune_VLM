@@ -182,8 +182,16 @@ class StitchedScorer:
         return out
 
 
+def native_messages(system: str, question: str) -> list[dict]:
+    """System + user turn (one image, then the question) for a native VLM's own chat template; shared by the
+    scorer and the Wave 7 LoRA trainer (``native_trainer.py``), so training and evaluation prompts are identical."""
+    return [{"role": "system", "content": [{"type": "text", "text": system}]},
+            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": question}]}]
+
+
 class NativeVLMScorer:
-    """Zero-shot baseline: a complete pretrained VLM answers the same questions on the same test images.
+    """Native VLM baseline: a complete pretrained VLM (zero-shot, or with Wave 7 LoRA) answers the same questions on
+    the same test images.
 
     Uses the model's own chat template and image processor (one sample per forward pass); letter
     scoring reads the next-token distribution right after the generation prompt, as for the
@@ -199,8 +207,7 @@ class NativeVLMScorer:
         """The VLM's own chat template + processor on one image (no shared batching with the stitched model)."""
         from PIL import Image
 
-        messages = [{"role": "system", "content": [{"type": "text", "text": self.system}]},
-                    {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": s["question"]}]}]
+        messages = native_messages(self.system, s["question"])
         text = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
         with Image.open(self.image_root / s["image_relpath"]) as im:
             image = im.convert("RGB")

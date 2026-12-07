@@ -5,7 +5,9 @@ revisions, git commit, artifact SHA256s (incl. ``lora.pt`` of an LLM-LoRA run), 
 frozen backbones, expected vs. actual sample counts and every deviation from the original config. A Wave 6
 run (``split.holdout_defects``) must also carry its held-out split record, the two unseen-defect artifacts and
 ``val_classify_logprobs.jsonl`` (the data of its temperature fit); a few-shot run (``train_k_shot``) must show exactly
-its k-shot images of the held-out types in train and none in val.
+its k-shot images of the held-out types in train and none in val. A native VLM run with ``native_vlm.lora`` (Wave 7)
+must carry ``lora.pt``, ``train_steps.jsonl``, ``val_classify_logprobs.jsonl`` (when classify is a task), a passed
+freeze audit over the vision tower and the base LLM, and a LoRA record showing that training moved the LoRA matrices.
 Count mismatches raise immediately instead of being written down as a warning.
 """
 from __future__ import annotations
@@ -159,6 +161,8 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
                 problems.append("LLM-LoRA run without a freeze_audit.lora record")
             elif "align" in manifest["config"] and rec.get("stage1_unchanged") is not True:
                 problems.append("two-stage LLM-LoRA run without proof that Stage 1 left LoRA unchanged")
+    if manifest["run_kind"] == "native_vlm" and "lora" in manifest["config"].get("native_vlm", {}):
+        problems += _native_lora_problems(manifest)
     if manifest["config"].get("split", {}).get("holdout_defects"):  # Wave 6 unseen-defect run
         missing_art = [a for a in ("unseen_report", "unseen_predictions", "val_classify_logprobs")
                        if a not in manifest["artifacts"]]
@@ -175,4 +179,32 @@ def verify_manifest(manifest: dict, run_dir: str | Path) -> list[str]:
                 leaked.append("val_unseen")
         if not counts or leaked:
             problems.append(f"held-out defect images not proven absent from train/val: {leaked or 'no record'}")
+    return problems
+
+
+def _native_lora_problems(manifest: dict) -> list[str]:
+    """Wave 7 native VLM + LoRA: artifacts, the freeze audit of every base tensor and the LoRA record."""
+    problems = []
+    wanted = ["lora", "train_steps", "predictions"]
+    if "classify" in manifest["config"]["data"]["tasks"]:
+        wanted.append("val_classify_logprobs")
+    missing_art = [a for a in wanted if a not in manifest["artifacts"]]
+    if missing_art:
+        problems.append(f"native VLM LoRA run without the artifacts {missing_art}")
+    audit = manifest["freeze_audit"] or {}
+    parts = audit.get("parts", [])
+    if not audit.get("passed"):
+        problems.append("freeze audit missing or failed")
+    elif not {"vision", "llm"} <= set(parts):
+        problems.append(f"freeze audit covers {parts}, not the vision tower and the base LLM")
+    else:
+        differ = [p for p in parts if audit.get(f"{p}_sha256_before") is None
+                  or audit.get(f"{p}_sha256_before") != audit.get(f"{p}_sha256_after")]
+        if differ:
+            problems.append(f"freeze audit digests differ before/after training: {differ}")
+    rec = audit.get("lora") or {}
+    if audit.get("trainable") != "lora_only" or not rec.get("excluded_from_frozen_digests") or not rec.get("n_tensors"):
+        problems.append("native VLM LoRA run without a freeze_audit.lora record")
+    elif not rec.get("n_changed_in_training"):
+        problems.append("native VLM LoRA run whose LoRA matrices never changed in training")
     return problems

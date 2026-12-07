@@ -70,11 +70,22 @@ def test_notebook_has_the_wave6_5_switch_and_preflight():
     assert "rep['calibration']" in text and "rep['fewshot']" in text
 
 
+def test_notebook_has_the_wave7_switch_outside_the_toy_preflight():
+    _, codes = code_cells()
+    text = "\n".join(codes)
+    assert "RUN_WAVE7 = False" in text
+    preflight = next(c for c in codes if c.startswith("PREFLIGHT = []"))
+    run_cell = next(c for c in codes if c.startswith("SESSION ="))
+    assert "configs/baseline_native_vlm_lora.yaml" in run_cell
+    assert "baseline_native_vlm_lora" not in preflight  # native_vlm has no tiny backend
+    assert "assert PREFLIGHT or RUN_WAVE7" in preflight and "if PREFLIGHT:" in preflight
+
+
 CN = r"[\u4e00-\u9fff]"
 
 
 DOCS = ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
-        "docs/wave6_unseen_protocol.md", "docs/tsmc_vlm_debate_report.md", "README.md"]
+        "docs/wave6_unseen_protocol.md", "docs/tsmc_vlm_debate_report.md", "docs/executive_summary_tsmc.md", "README.md"]
 
 
 @pytest.mark.parametrize("doc", DOCS)

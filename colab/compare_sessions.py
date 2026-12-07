@@ -194,7 +194,9 @@ def connection(run: Run) -> str:
     if run.kind == "linear_probe":
         return f"frozen-feature {c['probe']['kind']} probe"
     if run.kind == "native_vlm":
-        return f"native {c['native_vlm']['model_id']}"
+        lo = c["native_vlm"].get("lora")  # Wave 7: the fine-tuned native counterpart
+        tail = f" + LoRA r{lo['rank']} {'/'.join(lo['target_modules'])}" if lo else ""
+        return f"native {c['native_vlm']['model_id']}{tail}"
     parts = [c["projector"]["kind"]]
     if c["projector"]["output_norm"] != "none":
         parts.append(c["projector"]["output_norm"])

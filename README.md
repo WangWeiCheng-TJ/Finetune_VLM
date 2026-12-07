@@ -8,6 +8,7 @@
 - Wave 3全量10組結果、三個發現、Wave 4兩階段對齊與Wave 5 LLM-LoRA消融的設計動機：`docs/wave3_results_analysis.md`
 - Wave 6未見瑕疵類型的漏檢與解釋測試(事先鎖定的held-out清單、四種判定器、5條裁決準則)：`docs/wave6_unseen_protocol.md`
 - Gemini與Claude三輪對攻(Round 1主張、Round 2逐題重算、Round 3反擊)、產線架構共識與Wave 6.5設計(E = VLM OR probe、val溫度校正、logical未見、3-shot新瑕疵導入)及現有run的校正數字：`docs/tsmc_vlm_debate_report.md`
+- 2頁執行總結(16組演進、兩個教訓、Wave 6/6.5/7與產線分工、Case-RAG實跑數字)：`docs/executive_summary_tsmc.md`
 
 ## 1. 本地跑測試
 
@@ -40,7 +41,7 @@ zip內含`src/`、`configs/`、`colab/`、`requirements.txt`與`bundle_manifest.
 7. 畫圖：訓練曲線與val NLL、Probe/Linear/MLP/Permuted對照、norm比與跨圖cosine分佈、swap ΔNLL，以及DINOv2 patch heatmap(patch norm、CLS attention、kNN-to-normal距離疊GT mask)；每張圖標實際樣本數N。接著跑`colab/compare_sessions.py`寫出`<session>/comparison/`。
 8. 整個session(含圖)壓成`runs/<session>.zip`存回Drive。
 
-`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑2組LLM-LoRA；`RUN_WAVE6=True`另跑2組未見瑕疵漏檢測試(`WAVE6_SEEDS = [0, 1, 2]`時seed 1、2各開一個session，最後合併判讀準則5)。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
+`QUICK=True`(預設)只抓4類、每標籤最多6張、訓練1個epoch，約15分鐘跑通；確認沒問題再改`QUICK=False`跑全量。`RUN_STITCHING_SUITE=True`另跑518px pixel shuffle、Resampler與兩種雙視覺串接；`RUN_EXTRAS=True`另跑原生Qwen2.5-VL-3B基線與norm-gate；`RUN_WAVE4=True`另跑3組兩階段對齊(toy preflight也會先跑這3組)；`RUN_WAVE5=True`另跑2組LLM-LoRA；`RUN_WAVE6=True`另跑2組未見瑕疵漏檢測試(`WAVE6_SEEDS = [0, 1, 2]`時seed 1、2各開一個session，最後合併判讀準則5)；`RUN_WAVE6_5=True`另跑logical未見與3-shot導入；`RUN_WAVE7=True`另跑原生Qwen2.5-VL-3B + LoRA公平對照組(native_vlm沒有tiny backend，不進toy preflight)。`RUN_BASE=False`跳過前4組(probe、主實驗、Linear消融、permuted sanity)，只跑打開的Wave。
 
 ## 4. 拉回與報告
 
@@ -72,6 +73,14 @@ D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/
 
 `predictions.jsonl`的分類題只存選項字母，工具用run的split seed重建選項順序換回label，並核對每題GT字母與整體Macro-F1都和紀錄一致。Wave 5之前的session沒有逐張probe預測，(b)會明寫「未記錄」，改列最強模型最有把握的錯誤。
 
+## 6. Case-RAG拒答閘門
+
+```powershell
+D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<session>/<run> --out-dir results/case_rag_demo --min-score 0.35
+```
+
+讀一個通過`verify_manifest`的run：classify題給預測標籤與信心(選項字母機率)，caption題給受控詞表內的位置詞與型態詞，對同類別的歷史瑕疵case檢索。判正常就不檢索；最高分低於`--min-score`或同類別沒有case，就回`INSUFFICIENT_EVIDENCE_MANUAL_REVIEW`且不附任何case。預設`--bank-source eval_loo`用eval split自己的GT caption當歷史紀錄並排除自己；有原始資料時改`--bank-source train_split --data-dir <DIR> --local-mirror <MIRROR>`，只用train split。輸出`case_rag_report.json`(來源SHA256、參數、各群組命中率與拒答率、逐張結果)與`case_rag_report.md`。
+
 ## Config與overlay
 
 | 檔案 | 內容 |
@@ -81,6 +90,7 @@ D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/
 | `configs/sanity_permuted_captions.yaml` | 只打亂train的圖文配對，預期swap ΔNLL≈0、分類掉到多數類 |
 | `configs/baseline_dinov2_linear_probe.yaml` | 同一顆凍結DINOv2的closed-form ridge probe與kNN caption檢索 |
 | `configs/baseline_native_vlm_zero.yaml` | 不訓練的Qwen2.5-VL-3B-Instruct |
+| `configs/baseline_native_vlm_lora.yaml` | Wave 7：同一顆Qwen2.5-VL-3B，語言端`q_proj`/`v_proj`加LoRA(r=8、alpha=16、LR 1e-4)，與stitch run同切分、同樣本、2 epochs、有效batch 16 |
 | `configs/stitch_dinov2_pixelshuffle_hires.yaml` | 518px + 2×2 pixel shuffle(1369→361個token) |
 | `configs/stitch_dinov2_mlp_normgate.yaml` | Projector輸出RMSNorm + 可學習gate，初值對齊LLM詞表RMS |
 | `configs/stitch_dinov2_resampler.yaml` | 64-query Cross-Attention Resampler + 2D sin-cos位置(256→64個token) |
@@ -105,4 +115,5 @@ D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/
 - 兩階段run(`align` section)：Stage 1只跑凍結視覺塔與Projector(LLM decoder被hook擋住，一旦呼叫就報錯)，用caption在凍結詞表上的平均embedding做InfoNCE、加一個只在Stage 1存在的86類分類頭；Stage 2從Stage 1的Projector接著跑原本的LM loss，另加`align.stage2`的防坍縮項。凍結稽核從Stage 1開始前比到Stage 2結束後，`verify_manifest`會檢查這個範圍與3個Stage 1 artifact。
 - 未見瑕疵run(`split.holdout_defects`，選用欄位，不加或null就是原本的切分)：抽中的瑕疵類型所有影像只進test，`holdout_defect_split`先確認沒有merged group跨到已見與未見兩邊，切完再對train/val各assert一次零外洩；`run_manifest.json`的`data.holdout`與`counts.holdout_*`記錄抽中清單與各split預期/實際張數。classify題的選項與Stage 1分類頭都只有已見標籤。四種判定器(A：VLM 1-p(good)、B：ridge probe margin、C：kNN-to-normal最大patch距離、D：A OR C)只在val正常圖上依`unseen_eval.fpr_budget`鎖門檻，test只讀；結果寫進`unseen_report.json`與`unseen_predictions.jsonl`，兩者都列入artifact，`verify_manifest`缺任一個就報錯。3個seed的準則5用`python -m src.engine.unseen_eval aggregate --reports ... --out rule5.json`合併。
 - Wave 6.5：held-out run另報E(A OR B)與D vs E的exact McNemar(未見、已見各一次)，不改5條事先鎖定的準則。`unseen_eval.calibration`只用val classify題的字母log-prob擬合單一溫度T(範圍`[t_min, t_max]`，val NLL對1/T是凸函數)，凍結後套到test當`A_cal`，報ECE(10 bins)、p≥0.9預測數與答對率、AUROC與val鎖門檻下的漏檢率前後對比。每個有classify題的stitch run都寫`val_classify_logprobs.jsonl`(held-out run缺這個artifact，`verify_manifest`就報錯)；已完成的run用`python -m src.engine.unseen_eval calibrate --run-dir <RUN> --out cal.json`重算，沒有val log-prob的舊run只報test的T=1數字。`split.holdout_defects.train_k_shot`(選用，null = 0-shot)讓每種held-out類型k個group進train，新類型同時進classify選項與Stage 1分類頭，`unseen_report.json`的`fewshot`記錄VLM與probe在新類型上的Macro-F1、recall與成對McNemar。
+- 原生VLM + LoRA run(`native_vlm.lora`，選用欄位，結構與`llm.lora`相同，出現時必須有`train` section且`train.lr`等於`native_vlm.lora.lr`)：`src/engine/native_trainer.py`只對`model.language_model`注入LoRA，可訓練的只有`lora_A`/`lora_B`；vision tower、merger與base LLM的每個tensor在注入後、模型選擇後各做一次SHA256比對。prompt與評估時`NativeVLMScorer`用的完全相同，loss只算答案那一段。`verify_manifest`要求`lora.pt`、`train_steps.jsonl`、`val_classify_logprobs.jsonl`，以及LoRA矩陣確實被訓練更新。
 - 卡住的run整個跳過並在`colab_session.json`記原因；不在run內跳樣本，也不用try/except吞錯。實際處理樣本數與預期不符就assert失敗。

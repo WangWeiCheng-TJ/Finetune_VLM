@@ -24,6 +24,11 @@ keeps the plain group split; a block removes one defect type per category from t
 (``split_guard.holdout_defect_split``) and then requires the ``unseen_eval`` section, which configures the
 detectors and the temperature calibration of ``src/engine/unseen_eval.py``. Its optional ``train_k_shot`` (Wave 6.5)
 moves k source-image groups of every held-out type into train for the few-shot onboarding run.
+
+``native_vlm.lora`` (Wave 7) is optional in the same way as ``llm.lora`` and has the same sub-fields: present, the
+native VLM run fine-tunes LoRA on the q_proj / v_proj layers of its language model (``src/engine/native_trainer.py``)
+and then needs a ``train`` section; absent (``baseline_native_vlm_zero.yaml``), the run stays zero-shot and must not
+carry ``train``.
 """
 from __future__ import annotations
 
@@ -277,6 +282,7 @@ NATIVE_VLM = {
     "min_pixels": F("int"),
     "max_pixels": F("int"),
     "attn_implementation": F("str", choices=("sdpa", "eager")),
+    "lora": F("section", optional=True, schema=LORA),  # Wave 7: LoRA on the language model; absent = zero-shot
 }
 TINY = {
     "vision_hidden": F("int"),
@@ -308,7 +314,8 @@ REQUIRED_BY_KIND = {
     "native_vlm": ("run", "data", "split", "native_vlm", "prompt", "eval"),
 }
 # the dual-encoder pair (validated together) and the two-stage alignment block
-OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion", "align", "unseen_eval")}
+OPTIONAL_BY_KIND = {"stitch": ("vision_semantic", "fusion", "align", "unseen_eval"),
+                    "native_vlm": ("train",)}  # train only together with native_vlm.lora (Wave 7)
 
 
 class Cfg:
@@ -506,24 +513,20 @@ def _cross_checks(c: dict) -> None:
             raise ConfigError("align.stage2.aux_cls_weight > 0 anchors to the Stage 1 class head, which only "
                               "trains when align.stage1.cls_weight > 0")
 
+    if "native_vlm" in c:
+        _native_lora_checks(c)
+
     if "llm" in c:
         llm = c["llm"]
         if (llm["load_mode"] == "vlm_submodule") != (llm["submodule"] is not None):
             raise ConfigError("llm.submodule must be set exactly when llm.load_mode=vlm_submodule")
-        precision_dtype = {"fp32": "float32", "bf16": "bfloat16", "fp16": "float16"}
-        if "train" in c and precision_dtype[c["train"]["precision"]] != llm["dtype"]:
+        if "train" in c and PRECISION_DTYPE[c["train"]["precision"]] != llm["dtype"]:
             raise ConfigError(
                 f"train.precision={c['train']['precision']} does not match llm.dtype={llm['dtype']}")
         if llm["load_in_4bit"] and run["backend"] != "hf":
             raise ConfigError("llm.load_in_4bit is only available with run.backend=hf")
         if "lora" in llm:
-            lo = llm["lora"]
-            if lo["rank"] < 1:
-                raise ConfigError("llm.lora.rank must be >= 1")
-            if lo["alpha"] <= 0 or lo["lr"] <= 0:
-                raise ConfigError("llm.lora.alpha and llm.lora.lr must be positive")
-            if not 0 <= lo["dropout"] < 1:
-                raise ConfigError("llm.lora.dropout must be in [0, 1)")
+            _lora_checks(llm["lora"], "llm.lora")
 
     if "chat" in c:
         ch = c["chat"]
@@ -549,6 +552,40 @@ def _cross_checks(c: dict) -> None:
         t = c["diagnostics"]["thresholds"]
         if not 0 < t["norm_ratio_low"] < t["norm_ratio_high"]:
             raise ConfigError("diagnostics.thresholds needs 0 < norm_ratio_low < norm_ratio_high")
+
+
+PRECISION_DTYPE = {"fp32": "float32", "bf16": "bfloat16", "fp16": "float16"}
+
+
+def _lora_checks(lo: dict, path: str) -> None:
+    """Value ranges shared by ``llm.lora`` and ``native_vlm.lora``."""
+    if lo["rank"] < 1:
+        raise ConfigError(f"{path}.rank must be >= 1")
+    if lo["alpha"] <= 0 or lo["lr"] <= 0:
+        raise ConfigError(f"{path}.alpha and {path}.lr must be positive")
+    if not 0 <= lo["dropout"] < 1:
+        raise ConfigError(f"{path}.dropout must be in [0, 1)")
+
+
+def _native_lora_checks(c: dict) -> None:
+    """Wave 7: ``native_vlm.lora`` and ``train`` come together. LoRA is the only parameter group of the run, so
+    ``train.lr`` must equal ``native_vlm.lora.lr`` (one learning rate, written once in the manifest), and the training
+    precision must match the dtype the native VLM is loaded in."""
+    n = c["native_vlm"]
+    if "lora" not in n:
+        if "train" in c:
+            raise ConfigError("section train needs native_vlm.lora (a native VLM without LoRA is zero-shot)")
+        return
+    if "train" not in c:
+        raise ConfigError("native_vlm.lora requires the train section")
+    _lora_checks(n["lora"], "native_vlm.lora")
+    t = c["train"]
+    if PRECISION_DTYPE[t["precision"]] != n["dtype"]:
+        raise ConfigError(f"train.precision={t['precision']} does not match native_vlm.dtype={n['dtype']}")
+    if t["lr"] != n["lora"]["lr"]:
+        raise ConfigError("native_vlm.lora trains the LoRA matrices only: train.lr must equal native_vlm.lora.lr")
+    if t["epochs"] < 1 or t["batch_size"] < 1 or t["grad_accum"] < 1 or t["log_every"] < 1:
+        raise ConfigError("train.epochs, batch_size, grad_accum and log_every must be >= 1")
 
 
 _LABEL = re.compile(r"[^/\s]+/[^/\s]+")

@@ -31,7 +31,7 @@ def test_expected_config_set_exists():
             "stitch_dinov2_resampler_2stage_lora.yaml", "unseen_dinov2_resampler_hires518_2stage.yaml",
             "unseen_dinov2_resampler_hires518_2stage_lora.yaml",
             "unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml",
-            "fewshot3_dinov2_resampler_hires518_2stage_lora.yaml"} <= set(ALL_CONFIGS)
+            "fewshot3_dinov2_resampler_hires518_2stage_lora.yaml", "baseline_native_vlm_lora.yaml"} <= set(ALL_CONFIGS)
     assert {"toy_tiny.yaml", "quick_subset.yaml", "bf16.yaml", "toy_unseen.yaml", "toy_unseen_explicit.yaml",
             "seed1.yaml", "seed2.yaml"} <= set(OVERLAYS)
 
@@ -171,8 +171,8 @@ HOLDOUT_CONFIGS = ["fewshot3_dinov2_resampler_hires518_2stage_lora.yaml", "unsee
 
 
 def test_holdout_defects_only_in_the_wave6_configs():
-    assert set(HOLDOUT_CONFIGS) <= set(ALL_CONFIGS) and len(ALL_CONFIGS) == 20
-    for name in ALL_CONFIGS:  # the 16 earlier configs have no such field, so their config hashes are unchanged
+    assert set(HOLDOUT_CONFIGS) <= set(ALL_CONFIGS) and len(ALL_CONFIGS) == 21  # + Wave 7 baseline_native_vlm_lora
+    for name in ALL_CONFIGS:  # the 17 other configs have no such field, so their config hashes are unchanged
         raw = raw_config(name)
         assert ("holdout_defects" in raw["split"]) == (name in HOLDOUT_CONFIGS), name
         assert ("unseen_eval" in raw) == (name in HOLDOUT_CONFIGS), name
@@ -224,6 +224,15 @@ def test_colab_runner_adds_toy_unseen_only_to_holdout_configs():
     assert overlays_for(REPO, logical, base, toy=True) == base + [TOY_UNSEEN_EXPLICIT_OVERLAY]
     assert overlays_for(REPO, f"configs/{MAIN_NAME}", base, toy=True) == base
     assert overlays_for(REPO, f"configs/{HOLDOUT_CONFIGS[0]}", base, toy=False) == base
+
+
+def test_native_vlm_lora_only_in_the_wave7_config():
+    """Wave 7: the optional native_vlm.lora field (and with it the train section) appears in exactly one config."""
+    natives = [n for n in ALL_CONFIGS if raw_config(n)["run"]["kind"] == "native_vlm"]
+    assert natives == ["baseline_native_vlm_lora.yaml", "baseline_native_vlm_zero.yaml"]
+    for name in natives:
+        raw = raw_config(name)
+        assert ("lora" in raw["native_vlm"]) == ("train" in raw) == (name == "baseline_native_vlm_lora.yaml"), name
 
 
 def test_llm_lora_must_be_complete_when_present():

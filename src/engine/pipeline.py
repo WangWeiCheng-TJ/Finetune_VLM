@@ -25,6 +25,9 @@ options and answer of each val classify question, the only input of the temperat
 (``unseen_eval.calibrate_temperature``; a Wave 6 run fits it in-run, any run can be calibrated later with
 ``python -m src.engine.unseen_eval calibrate --run-dir``). With ``split.holdout_defects.train_k_shot`` (few-shot
 onboarding) the held-out types have k training groups, so they are ordinary classify options and Stage 1 classes.
+A native VLM run with ``native_vlm.lora`` (Wave 7, ``src/engine/native_trainer.py``) first fine-tunes LoRA on the
+language model with the stitch runs' split, samples and training budget, then evaluates like the zero-shot baseline; it
+adds ``lora.pt``, ``train_steps.jsonl``, ``val_classify_logprobs.jsonl`` and a freeze audit over every base tensor.
 """
 from __future__ import annotations
 
@@ -50,6 +53,7 @@ from src.engine.diagnostics import (collect_tokens, cosine_report, diagnose_samp
                                     norm_report, pooled_cosine_matrix, verdict)
 from src.engine.evaluator import (NativeVLMScorer, StitchedScorer, caption_metrics, evaluate_samples,
                                   load_native_vlm)
+from src.engine.native_trainer import train_native_vlm_lora
 from src.engine.stage1_align import Stage2Aux, build_targets, train_stage1
 from src.engine.trainer import save_projector, train_projector
 from src.engine.unseen_eval import run_unseen_eval
@@ -169,6 +173,20 @@ PROBE_NOT_IN_METRICS = ("test_predictions", "features")
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def write_val_classify_logprobs(scorer, val_samples: list[dict], out_dir: Path, manifest: RunManifest) -> dict:
+    """Option log-probs of every val classify question -> ``val_classify_logprobs.jsonl`` (the only data a temperature
+    may be fitted on); returns sample_id -> {letter: log-prob}."""
+    val_cls = [s for s in val_samples if s["task"] == "classify"]
+    val_letters = scorer.letter_scores(val_cls)
+    manifest.record_count("val_classify_logprobs", len(val_cls), len(val_letters))
+    _write_jsonl(out_dir / "val_classify_logprobs.jsonl",
+                 [{"sample_id": s["record_id"], "label": s["label"], "is_anomalous": s["is_anomalous"],
+                   "options": s["options"], "answer": s["answer"], "letter_logprobs": val_letters[s["sample_id"]]}
+                  for s in val_cls])
+    manifest.add_artifact("val_classify_logprobs", out_dir / "val_classify_logprobs.jsonl", out_dir)
+    return val_letters
 
 
 def lora_digests(model) -> dict[str, str]:
@@ -310,14 +328,7 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
     manifest.add_artifact("predictions", out_dir / "predictions.jsonl", out_dir)
     val_letters = None
     if "classify" in cfg.data.tasks:  # val option log-probs: the only data a temperature may be fitted on
-        val_cls = [s for s in samples["val"] if s["task"] == "classify"]
-        val_letters = scorer.letter_scores(val_cls)
-        manifest.record_count("val_classify_logprobs", len(val_cls), len(val_letters))
-        _write_jsonl(out_dir / "val_classify_logprobs.jsonl",
-                     [{"sample_id": s["record_id"], "label": s["label"], "is_anomalous": s["is_anomalous"],
-                       "options": s["options"], "answer": s["answer"], "letter_logprobs": val_letters[s["sample_id"]]}
-                      for s in val_cls])
-        manifest.add_artifact("val_classify_logprobs", out_dir / "val_classify_logprobs.jsonl", out_dir)
+        val_letters = write_val_classify_logprobs(scorer, samples["val"], out_dir, manifest)
 
     d = cfg.diagnostics
     # a held-out image's classify sample has no reference answer, so it has no NLL to swap (Wave 6 only)
@@ -381,19 +392,63 @@ def run_linear_probe(cfg: Cfg, splits, image_root: Path, out_dir: Path, device: 
     manifest.set("diagnostics", {"probe_macro_f1": probe["test_macro_f1"]})
 
 
-def run_native(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest):
-    """Untrained native VLM on the same eval samples (same prompts, same letter scoring)."""
+def run_native_lora(cfg: Cfg, model, processor, samples: dict, image_root: Path, out_dir: Path,
+                    manifest: RunManifest, log) -> dict:
+    """Wave 7: LoRA on the native VLM's language model, trained on the train split and selected on val.
+
+    Writes ``train_steps.jsonl`` (per optimizer step) and ``lora.pt`` (the selected epoch's LoRA tensors, also
+    saved whenever the tracked epoch improves), records per-epoch sample counts and the freeze audit, and returns
+    the ``metrics.train`` record."""
+    lora_cfg = cfg.native_vlm.lora
+    meta = {"kind": "native_vlm_lora", "model_id": cfg.native_vlm.model_id, "lora": lora_cfg.to_dict(),
+            "config_sha256": config_sha256(cfg)}
+    steps_path = out_dir / "train_steps.jsonl"
+
+    def save_best(epoch: int, val_nll: float) -> None:
+        save_lora(model, out_dir / "lora.pt", {**meta, "epoch": epoch, "val_nll": val_nll})
+        log(f"saved native LoRA checkpoint (epoch {epoch}, val_nll {val_nll:.4f})")
+
+    result = train_native_vlm_lora(model, processor, samples["train"], samples["val"], image_root, cfg.prompt.system,
+                                   cfg.train, lora_cfg, cfg.run.seed, log, step_log_path=steps_path,
+                                   on_epoch_best=save_best)
+    for epoch, seen in enumerate(result["samples_per_epoch"]):
+        manifest.record_count(f"train_epoch{epoch}_samples", len(samples["train"]), seen)
+    for epoch, seen in enumerate(result["val_samples_per_epoch"]):
+        manifest.record_count(f"val_epoch{epoch}_samples", len(samples["val"]), seen)
+    manifest.set("freeze_audit", result["freeze_audit"])
+    if not steps_path.exists():
+        _write_jsonl(steps_path, result["step_log"])
+    manifest.add_artifact("train_steps", steps_path, out_dir)
+    save_lora(model, out_dir / "lora.pt", meta)
+    manifest.add_artifact("lora", out_dir / "lora.pt", out_dir)
+    return {**{k: result[k] for k in ("history", "optimizer_steps", "overflow_skips", "best_val_nll")},
+            "n_lora_modules": len(result["lora_modules"])}
+
+
+def run_native(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, device: str, manifest: RunManifest,
+               log=print):
+    """Native VLM on the same eval samples (same prompts, same letter scoring): zero-shot, or after Wave 7 LoRA
+    fine-tuning when ``native_vlm.lora`` is set (train / val samples built exactly as in a stitch run)."""
     model, processor, info = load_native_vlm(cfg, device)
     manifest.set("models", {"native_vlm": info})
-    eval_samples = build_task_samples(splits[cfg.eval.split], list(cfg.data.tasks), list(cfg.data.mcq_types),
-                                      cfg.prompt, label_space(records), cfg.split.seed)
+    lora = "lora" in cfg.native_vlm
+    space = label_space(records)
+    wanted = dict.fromkeys(SPLITS if lora else (cfg.eval.split,))
+    samples = {s: build_task_samples(splits[s], list(cfg.data.tasks), list(cfg.data.mcq_types), cfg.prompt, space,
+                                     cfg.split.seed) for s in wanted}
+    metrics_rec = {}
+    if lora:
+        metrics_rec["train"] = run_native_lora(cfg, model, processor, samples, image_root, out_dir, manifest, log)
+    eval_samples = samples[cfg.eval.split]
     scorer = NativeVLMScorer(model, processor, image_root, cfg.prompt.system, cfg.eval)
     metrics, preds = evaluate_samples(scorer, eval_samples, cfg.eval)
     for task, n in metrics["n_samples"].items():
         manifest.record_count(f"eval_{task}", sum(s["task"] == task for s in eval_samples), n)
     _write_jsonl(out_dir / "predictions.jsonl", preds)
     manifest.add_artifact("predictions", out_dir / "predictions.jsonl", out_dir)
-    manifest.set("metrics", {"eval": metrics})
+    if lora and "classify" in cfg.data.tasks:
+        write_val_classify_logprobs(scorer, samples["val"], out_dir, manifest)
+    manifest.set("metrics", {"eval": metrics, **metrics_rec})
 
 
 def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch: Fetch, git: dict,
@@ -443,7 +498,7 @@ def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch:
         elif cfg.run.kind == "linear_probe":
             run_linear_probe(cfg, splits, image_root, out_dir, device, manifest)
         else:
-            run_native(cfg, splits, records, image_root, out_dir, device, manifest)
+            run_native(cfg, splits, records, image_root, out_dir, device, manifest, log)
         manifest.add_artifact("run_log", log_path, out_dir)
         manifest.finish("completed")
     except BaseException as exc:  # record the failure in the manifest, then re-raise (never swallowed)
