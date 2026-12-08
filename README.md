@@ -94,7 +94,7 @@ LoRA讓VLM在瑕疵圖上過度自信：凍結LLM時A只漏5.1%，開LoRA後漏2
 - Wave 6未見瑕疵類型的漏檢與解釋測試(事先鎖定的held-out清單、四種判定器、5條裁決準則)與4個held-out run的GPU實測：`docs/wave6_unseen_protocol.md`
 - Gemini與Claude三輪對攻(Round 1主張、Round 2逐題重算、Round 3反擊)、產線架構共識與Wave 6.5設計(E = VLM OR probe、val溫度校正、logical未見、3-shot新瑕疵導入)及現有run的校正數字：`docs/tsmc_vlm_debate_report.md`
 - 執行總結(21組演進、兩個教訓、Wave 6/6.5/7與產線分工、Wave 6/6.5/7的GPU實測、Case-RAG實跑數字、Wave 8 text_only vs visual_grounded拒答對照、Wave 9多run Case-RAG評測)：`docs/executive_summary_tsmc.md`
-- 重現指令：第7節；發佈前檢查：第8節
+- 重現指令：第7節；發佈前檢查：第8節；Wave 11檢測CLI與延遲剖析：第9節
 
 ## 1. 本地跑測試
 
@@ -229,6 +229,34 @@ D:\Program\envs\pytorch\python.exe scripts/verify_release.py
 ```
 
 只讀不寫，印出JSON摘要，全部通過exit 0、否則exit 1。檢查4項：`configs/*.yaml`都通過`load_config`、每個overlay至少能疊上一個config；`README.md`與`docs/*.md`中英之間沒有空格、沒有禁用詞；`src/`與`configs/`沒有寫死本機絕對路徑；`colab/pack_for_colab.py`打包的內容涵蓋所有`src.*`/`colab.*` import與被引用的config，且每個`configs/*.yaml`都能從notebook或`colab_runner.py`跑到。
+
+## 9. Wave 11檢測CLI與延遲剖析
+
+```powershell
+# 離線重播：不需GPU與權重，逐張跑完整個決策流程
+D:\Program\envs\pytorch\python.exe scripts/inspect_cli.py --replay-run results/20261206-063945-full/stitch_dinov2_resampler_2stage_lora__bf16 --case-type conflict --limit 5 --json-out results/inspect_demo/conflict.json
+# 即時推論：stitch run的config重建模型，載入projector.pt與lora.pt(先驗SHA256)
+D:\Program\envs\pytorch\python.exe scripts/inspect_cli.py --checkpoint results/<session>/<run> --image <IMAGE_PATH>
+# 參數量、KV cache與prefill FLOPs(CPU)；--cuda-bench在Colab GPU上另量p50/p95/p99與峰值顯存
+D:\Program\envs\pytorch\python.exe scripts/benchmark_latency.py --analytic
+```
+
+`scripts/inspect_cli.py`對每張圖輸出一筆`InspectionDecision`：VLM預測標籤、`1-p(good)`、信心(run有val溫度T時用T校正，否則標`uncalibrated_T1`)、probe標籤與margin、E = VLM OR probe的判定，以及Case-RAG狀態。判定規則：兩邊都判瑕疵是`DEFECT_DETECTED`，只有一邊判是`ESCALATE_REVIEW`，都沒判是`PASS_NORMAL`。有`unseen_report.json`的run改用val鎖定的A/B門檻，逐張重算的A_vlm與E旗標必須和`unseen_predictions.jsonl`一致；別的run的report會被拒絕。Case-RAG狀態有4種：`MATCHED`附歷史case ID與已驗證描述當SOP，`REFUSED_VISUAL_TEXT_CONFLICT`，`REFUSED_LOW_SIMILARITY`，VLM判正常時是`SKIPPED_NORMAL`。`--image`用路徑子字串篩選，`--case-type escape`列出GT是瑕疵、cascade卻放行的圖。即時模式沒有probe，只用VLM判定，Case-RAG走`text_only`；權重不在Hugging Face快取時直接報錯並列出缺的checkpoint，加`--allow-download`才會下載。
+
+冠軍run的302張：`DEFECT_DETECTED` 202、`ESCALATE_REVIEW` 24、`PASS_NORMAL` 76；Case-RAG命中128、視覺衝突拒答81、低相似拒答7、判正常不檢索86，與Wave 8的`visual_grounded`報告逐項相同。VLM漏掉的9張瑕疵裡，probe接住7張送複檢，剩2張放行(`cable/poke_insulation/002`、`transistor/damaged_case/002`)。
+
+`scripts/benchmark_latency.py --analytic`寫出`results/all_21_runs_comparison/latency_profile.json`與`.md`。每張圖的文字預算是128個token，KV cache以bf16計；FLOPs是解析式；rel欄位除以冠軍：
+
+| variant | LLM視覺token | 可訓練參數 | KV cache | LLM attention FLOPs | prefill總FLOPs(含視覺塔) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `dinov2_mlp2_224` | 256 | 3.5M | 10.50 MiB(2.00x) | 4.00x | 1.94x |
+| `dinov2_resampler_224_lora`(冠軍) | 64 | 7.0M | 5.25 MiB | 1.00x | 1.00x |
+| `dinov2_resampler_518_2stage` | 64 | 6.0M | 5.25 MiB(1.00x) | 1.00x | 1.46x |
+| `native_qwen25_vl_3b_lora@224` | 64 | 1.8M | 6.75 MiB(1.29x) | 1.71x | 2.53x |
+| `native_qwen25_vl_3b_lora@518`(504px) | 324 | 1.8M | 15.89 MiB(3.03x) | 9.50x | 7.68x |
+| `native_qwen25_vl_3b_lora@run_config`(448px) | 256 | 1.8M | 13.50 MiB(2.57x) | 6.86x | 6.32x |
+
+518px的Resampler把LLM端成本壓回和224px相同，多出的成本全在DINOv2(1374個token)。Wave 7實際用的是`min_pixels = max_pixels = 448 x 448`那一列。總參數由各checkpoint的config算出，與HF模組逐一數出的值相同：DINOv2 86.6M、Qwen2.5-1.5B 1,543.7M、Qwen2.5-VL-3B 3,754.6M。projector與LoRA參數另和3個stitch run的manifest核對。整個run的實測時間取自manifest的`finished_at - started_at`，含訓練與評估，各run的GPU也不同(L4、A100、T4)，只能當成本紀錄，不能當單張延遲比較。
 
 ## Config與overlay
 
