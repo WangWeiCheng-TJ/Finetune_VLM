@@ -191,9 +191,9 @@ D:\Program\envs\pytorch\python.exe scripts/eval_case_rag_suite.py --results-root
 
 找出每個帶`predictions.jsonl`與`run_manifest.json`的`<session>/<run>/`；沒通過`verify_manifest`的run整個跳過並列出原因。每個run用`case_rag.run_case_rag`(`eval_loo`、`min_score=0.35`、`top_k=3`)跑`text_only`，manifest有`probe_predictions`的run另跑`visual_grounded`。每種模式報：分類正確的瑕疵命中率(`n_defect_correct_match_rate`)、判錯類型拒答率(`n_defect_wrong_refusal_rate`)、正常圖誤報拒答率、held-out run的未見瑕疵拒答率(`n_unseen_defect_refusal_rate`，held-out清單取自manifest的`data.holdout`並與`unseen_report.json`核對)與檢索到已見類型case的比例，以及拒答Precision/Recall/F1。漏檢的瑕疵不進閘門，另列張數，不算閘門的false negative。`eval_loo`的歷史case也含同一種held-out類型的其他test圖，只有已見類型的歷史候選更少、最高分只降不升，所以未見拒答率是下限。輸出`case_rag_suite.json`、`case_rag_suite.md`與`case_rag_suite/<session>__<run>/`底下各run的報告；`--require`列出的run沒被評到就在寫完輸出後報錯。
 
-## 7. Wave 6/6.5/7/8/9重現指令
+## 7. Wave 6/6.5/7/8/9/10重現指令
 
-Wave 6～7的GPU run都從`colab/run_colab_gpu.ipynb`開關，跑完照第4節拉回；Wave 8與Wave 9只讀已完成的run，在本機CPU上跑。
+Wave 6～7的GPU run都從`colab/run_colab_gpu.ipynb`開關，跑完照第4節拉回；Wave 8～10只讀已完成的run，在本機CPU上跑。
 
 ```powershell
 # Wave 6：RUN_WAVE6=True(WAVE6_SEEDS = [0, 1, 2])，拉回3個seed的session後合併判讀準則5
@@ -208,9 +208,19 @@ D:\Program\envs\pytorch\python.exe -m src.engine.case_rag --run-dir results/<ses
 D:\Program\envs\pytorch\python.exe colab/compare_sessions.py --sessions results/20261201-071440-full results/20261206-053428-full results/20261206-063945-full results/20261206-140023-hires518-2stage-lora results/20261207-155015-w6_unseen_frozen results/20261207-163347-w6_unseen_lora results/20261207-171835-w6_unseen_logical results/20261207-180548-w6_fewshot3 results/20261207-185142-w7_native_vlm_lora --out-dir results/all_21_runs_comparison
 D:\Program\envs\pytorch\python.exe scripts/eval_case_rag_suite.py
 D:\Program\envs\pytorch\python.exe scripts/plot_wave_summary.py
+# Wave 10：錯誤鑑識與成對McNemar、多seed彙整準則5、離線HTML儀表板
+D:\Program\envs\pytorch\python.exe scripts/error_forensics.py
+D:\Program\envs\pytorch\python.exe scripts/aggregate_multiseed.py --runs <seed0_run> <seed1_run> <seed2_run> --out-json results/multiseed/rule5.json
+D:\Program\envs\pytorch\python.exe scripts/build_dashboard.py
 ```
 
 `scripts/plot_wave_summary.py`讀`comparison_report.json`與4個held-out run的`unseen_report.json`，寫出兩張200 dpi的英文標籤圖：`stitched_vs_native_lora.png`(1.5B拼接的5步演進、3B原生Qwen2.5-VL的zero-shot與LoRA、DINOv2 probe上界，Macro-F1與異常判定Acc各一格)與`unseen_escape_summary.png`(4個held-out run × A~E五個判定器的未見漏檢率，附Clopper-Pearson 95%區間與每組未見張數N)。
+
+`scripts/error_forensics.py`只讀通過`verify_manifest`的run，逐張圖分兩軸歸類。VLM軸：`correct`、`critical_escape`(瑕疵判成正常)、`false_alarm`(正常判成瑕疵)、`subtype_confusion`(瑕疵類型判錯)。有`probe_predictions.jsonl`的run另分probe軸：`alignment_drop`(probe對、VLM錯)、`vlm_recovery`(probe錯、VLM對)、`vision_blind`(兩邊都錯)。4組head-to-head在同一批302張圖上做exact McNemar，分類與異常判定各一次：冠軍對原生3B + LoRA分類p=8.4e-10(只有冠軍答對90張、只有原生答對25張)、異常判定p=3.1e-7；518px凍結版對原生3B + LoRA分類p=1.6e-5；冠軍對518px凍結版分類p=0.019，異常判定兩邊都是0.950(各自獨對9張，p=1)；兩階段對單階段LoRA分類p=1.6e-33。冠軍的302張裡`alignment_drop`50張、`vlm_recovery`25張、`vision_blind`35張，漏檢9張、誤報6張。輸出`error_forensics.json`與`error_forensics.md`，另含兩邊最常見的10組混淆與15類的分類Acc差。
+
+`scripts/aggregate_multiseed.py`吃同一個held-out config不同seed的run資料夾(`unseen_report.json`加`metrics.json`；沒有`metrics.json`時讀`run_manifest.json`的`metrics`，來源記在輸出裡)，報Macro-F1、異常判定Acc、A~E的未見/已見漏檢率與val溫度校正前後test ECE的平均、樣本標準差、最小與最大值。少於2個seed時準則5回`pending_multi_seed`；2個以上回`decided`，裁決沿用`unseen_eval.aggregate`，另報各判定器「未見減已見漏檢率」的正負號是否每個seed一致，以及E、B、A裡平均未見漏檢最低的那個是否每個seed都最低、領先幅度是否大於seed間差距。目前只有seed 0，準則5仍未裁決。
+
+`scripts/build_dashboard.py`讀`comparison_report.json`、`case_rag_suite.json`、`error_forensics.json`、4個`unseen_report.json`、各run manifest的GPU與dtype，以及`results/all_21_runs_comparison/`的4張PNG，寫出單一檔案`tsmc_vlm_dashboard.html`(約1.5 MB)。CSS、JS、資料與base64圖片全部內嵌，沒有外部`src`/`href`，離線就能開。頁面有KPI卡與硬體/精度標示(L4 bf16 10組、A100 bf16 5組、T4 fp16 6組)、可排序與篩選的21組總表、4個held-out run的A~E漏檢率與95%區間、溫度校正與準則1~5、成對McNemar與失敗分類、Case-RAG兩種模式對照，以及點擊放大的圖庫。
 
 ## 8. 發佈前檢查
 
