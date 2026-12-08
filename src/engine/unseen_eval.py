@@ -107,13 +107,16 @@ def clopper_pearson(k: int, n: int, level: float) -> tuple[float, float]:
 
 
 def mcnemar_exact(b: int, c: int) -> float:
-    """Two-sided exact McNemar p-value on the discordant pairs: 2 * P(X <= min(b, c)), X ~ Bin(b + c, 1/2)."""
+    """Two-sided exact McNemar p-value on the discordant pairs: 2 * P(X <= min(b, c)), X ~ Bin(b + c, 1/2).
+
+    The binomial tail is summed in log space (``binom_cdf``, Wave 12 / audit P5): the old ``sum(comb) / 2.0 ** n``
+    raised ``OverflowError`` once b + c >= 1024. Small-n values agree with the integer form to < 1e-12 relative."""
     if b < 0 or c < 0:
         raise ValueError("discordant counts must be >= 0")
     n = b + c
     if n == 0:
         return 1.0
-    return min(1.0, 2.0 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2.0 ** n)
+    return min(1.0, 2.0 * binom_cdf(min(b, c), n, 0.5))
 
 
 def average_ranks(x: np.ndarray) -> np.ndarray:

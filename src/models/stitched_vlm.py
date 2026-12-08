@@ -198,9 +198,10 @@ class StitchedVLM(nn.Module):
             raise ValueError("every row needs at least one answer token")
         logits = self.llm.get_output_embeddings()(hidden[:, :-1][mask]).float()
         token_nll = F.cross_entropy(logits, targets[mask], reduction="none")
-        rows = mask.nonzero()[:, 0]
-        sums = torch.zeros(mask.shape[0], device=self.device, dtype=token_nll.dtype).index_add(0, rows, token_nll)
-        return sums, mask.sum(dim=1)
+        # dense [B, T] then a row sum (audit P4): masked_scatter fills row-major, the order ``hidden[:, :-1][mask]``
+        # produced, so the sums equal the old index_add ones up to summation order, without CUDA atomic adds
+        dense = torch.zeros(mask.shape, device=self.device, dtype=token_nll.dtype).masked_scatter(mask, token_nll)
+        return dense.sum(dim=1), mask.sum(dim=1)
 
     def loss(self, batch: dict) -> torch.Tensor:
         """Token-mean answer NLL over the batch (equals HF's ``labels=`` loss; see the tests)."""
@@ -212,7 +213,7 @@ class StitchedVLM(nn.Module):
         hidden = self.hidden_states(batch, visual_override)
         idx = batch["prompt_len"].to(self.device) - 1  # last prompt position: the one that predicts the answer
         h = hidden[torch.arange(hidden.shape[0], device=self.device), idx]
-        return torch.log_softmax(self.llm.get_output_embeddings()(h).float(), dim=-1)
+        return torch.log_softmax(fp32_head_logits(self.llm.get_output_embeddings(), h), dim=-1)
 
     @torch.no_grad()
     def generate(self, batch: dict, max_new_tokens: int, eos_token_id: int, pad_token_id: int) -> torch.Tensor:
@@ -229,6 +230,27 @@ class StitchedVLM(nn.Module):
                                                            batch.get("pixel_values_semantic")))
         return self.llm.generate(inputs_embeds=embeds, attention_mask=attention_mask, use_model_defaults=False,
                                  generation_config=greedy_config(max_new_tokens, eos_token_id, pad_token_id))
+
+
+HEAD_CHUNK_ROWS = 16384  # vocabulary rows cast to fp32 at a time; memory only, every logit is the same dot product
+
+
+def fp32_head_logits(head: nn.Module, h: torch.Tensor) -> torch.Tensor:
+    """Output-head logits [..., V] computed in float32 from hidden states ``h`` [..., D] (Wave 12, audit P6 / F3).
+
+    The head's own bf16 matmul puts option logits of magnitude 16-32 on a 0.125 grid, so two letters often tie
+    exactly and ``pick_letter`` hands the tie to the lowest letter. Casting the head's output afterwards does not undo
+    that; the matmul itself has to run in fp32. The weight is cast ``HEAD_CHUNK_ROWS`` rows at a time (a full fp32
+    copy of Qwen2.5's 151,936 x 1536 head is 0.93 GB). Under fp32 weights the result equals ``head(h)``.
+    Only a plain ``nn.Linear`` head is accepted: a quantised head has no fp32 weight to read, and raises."""
+    if type(head) is not nn.Linear:
+        raise TypeError(f"fp32 readout needs an nn.Linear output head, got {type(head).__name__}")
+    x = h.float()
+    parts = []
+    for start in range(0, head.weight.shape[0], HEAD_CHUNK_ROWS):
+        rows = slice(start, start + HEAD_CHUNK_ROWS)
+        parts.append(F.linear(x, head.weight[rows].float(), None if head.bias is None else head.bias[rows].float()))
+    return torch.cat(parts, dim=-1)
 
 
 def greedy_config(max_new_tokens: int, eos_token_id, pad_token_id):

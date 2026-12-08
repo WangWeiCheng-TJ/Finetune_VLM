@@ -6,9 +6,10 @@ Guards (all raise, none are logged-and-continued):
 - the optimizer may only hold projector parameters; frozen modules must never receive ``.grad``;
 - a non-finite (unscaled) loss stops the run at that step;
 - projector weights must stay finite after every optimizer step;
-- fp16 uses dynamic loss scaling (``GradScaler``): an overflowing *scaled* gradient makes the scaler
-  skip that step by design; skips are counted and the run stops once ``train.max_overflow_skips``
-  is exceeded;
+- fp16 uses dynamic loss scaling (``GradScaler``, settings from ``make_grad_scaler``): an overflowing *scaled*
+  gradient makes the scaler skip that step by design; skips are counted and the run stops once
+  ``train.max_overflow_skips`` is exceeded. Every step record carries the ``loss_scale`` it ran at (null without
+  a scaler), so the scale schedule and the LR-schedule shift on skipped steps (audit F5) are visible in the log;
 - per-tensor SHA256 digests of every frozen part (``model.frozen_parts()``: the DINOv2 tower, the
   SigLIP / CLIP tower of a dual-encoder model, the LLM) are taken before and after training and must
   be identical; a mismatch names the part and the tensors that changed.
@@ -19,7 +20,9 @@ logged ``loss``, the epoch means and model selection stay on the LM answer NLL a
 LLM-LoRA runs (``model.has_lora``) train two AdamW parameter groups under the same warmup / decay schedule:
 the projector at ``train.lr`` and the ``lora_A`` / ``lora_B`` matrices at ``lora_lr`` (``llm.lora.lr``). Every
 guard above then admits exactly projector + LoRA; the freeze audit still covers every base LLM weight. Gradient
-clipping, the finiteness check and ``select_by=val_loss`` cover both groups.
+clipping, the finiteness check and ``select_by=val_loss`` cover both groups. Their pre-clip norms are logged
+separately (``grad_norm_projector`` / ``grad_norm_lora``, audit P7): one global clip scales both groups by the same
+factor, so the log shows which group dominates the clipped norm.
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
+from src.config import FP16_SCALER_DEFAULT
 from src.data.defect_dataset import collate
 from src.models.freeze_guard import (assert_no_frozen_grads, assert_optimizer_params, assert_trainable_exact,
                                      freeze_audit, frozen_digests)
@@ -48,6 +52,40 @@ def lr_lambda(step: int, total: int, warmup: int, scheduler: str) -> float:
         return 1.0
     progress = (step - warmup) / max(1, total - warmup)
     return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+
+def grad_scaler_settings(train_cfg) -> dict | None:
+    """Resolved GradScaler settings: None unless ``train.precision`` is fp16; then ``train.fp16_scaler`` if the config
+    has it, else ``FP16_SCALER_DEFAULT``. ``source`` says which, so a run's metrics show where the scale came from."""
+    if train_cfg.precision != "fp16":
+        return None
+    if "fp16_scaler" in train_cfg:
+        s = train_cfg.fp16_scaler
+        return {"init_scale": float(s.init_scale), "growth_interval": int(s.growth_interval),
+                "source": "train.fp16_scaler"}
+    return {**FP16_SCALER_DEFAULT, "source": "default"}
+
+
+def make_grad_scaler(device_type: str, train_cfg) -> tuple[torch.amp.GradScaler, dict | None]:
+    """``(scaler, settings)``; a disabled scaler (a no-op) under bf16 / fp32, where ``settings`` is None."""
+    settings = grad_scaler_settings(train_cfg)
+    if settings is None:
+        return torch.amp.GradScaler(device_type, enabled=False), None
+    return torch.amp.GradScaler(device_type, init_scale=settings["init_scale"],
+                                growth_interval=settings["growth_interval"], enabled=True), settings
+
+
+def group_grad_norms(opt: torch.optim.Optimizer) -> list[float | None]:
+    """Pre-clip L2 norm of the (already unscaled) gradients of each parameter group; None where non-finite."""
+    norms = []
+    for group in opt.param_groups:
+        grads = [p.grad.detach().float() for p in group["params"] if p.grad is not None]
+        if not grads:
+            norms.append(0.0)
+            continue
+        norm = float(torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads])))
+        norms.append(norm if math.isfinite(norm) else None)
+    return norms
 
 
 @torch.no_grad()
@@ -107,7 +145,7 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     warmup = int(train_cfg.warmup_ratio * total_steps)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, partial(lr_lambda, total=total_steps, warmup=warmup, scheduler=train_cfg.scheduler))
-    scaler = torch.amp.GradScaler(model.device.type, enabled=precision == "fp16")
+    scaler, scaler_settings = make_grad_scaler(model.device.type, train_cfg)
 
     history, step_log, best_val, best_state, overflow_skips, step = [], [], math.inf, None, 0, 0
     samples_per_epoch, val_samples_per_epoch = [], []
@@ -138,6 +176,7 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
                 for part_name, part in frozen.items():
                     assert_no_frozen_grads(part, part_name, allow_lora=lora and part_name == "llm")
                 scaler.unscale_(opt)
+                group_norms = group_grad_norms(opt) if lora else None  # [projector, LoRA], before clipping
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, train_cfg.grad_clip))
                 scale_before = scaler.get_scale() if scaler.is_enabled() else None
                 lrs_used = sched.get_last_lr()  # one per parameter group: [projector] or [projector, LoRA]
@@ -162,11 +201,12 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
                 step += 1
                 step_rec = {"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
                             "grad_norm": grad_norm if math.isfinite(grad_norm) else None,  # inf on fp16 overflow
-                            "skipped": bool(skipped)}
+                            "skipped": bool(skipped), "loss_scale": scale_before}  # null under bf16 / fp32
                 if aux_loss is not None:
                     step_rec["aux_loss"] = sum(aux_window) / len(aux_window)
                 if lora:
                     step_rec["lora_lr"] = lrs_used[1]
+                    step_rec["grad_norm_projector"], step_rec["grad_norm_lora"] = group_norms
                 step_log.append(step_rec)
                 if step_log_path is not None:
                     with open(step_log_path, "a", encoding="utf-8") as fh:
@@ -204,7 +244,8 @@ def train_projector(model, train_ds, val_ds, train_cfg, pad_token_id: int, seed:
     audit = freeze_audit(digests_before, frozen_digests(model.frozen_parts()))  # raises on any changed tensor
     return {"history": history, "step_log": step_log, "optimizer_steps": step, "overflow_skips": overflow_skips,
             "samples_per_epoch": samples_per_epoch, "val_samples_per_epoch": val_samples_per_epoch,
-            "best_val_nll": best_val if best_state is not None else None, "freeze_audit": audit}
+            "best_val_nll": best_val if best_state is not None else None, "freeze_audit": audit,
+            "grad_scaler": scaler_settings}
 
 
 def save_projector(projector, path, meta: dict) -> str:

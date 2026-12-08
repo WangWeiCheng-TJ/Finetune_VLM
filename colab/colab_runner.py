@@ -112,8 +112,10 @@ def zip_session(session_dir: Path) -> Path:
     return Path(archive)
 
 
-def _try_load_completed(run_dir: Path, expected_cfg_sha: str, verify_manifest_fn) -> dict | None:
-    """Return the verified manifest if ``run_dir`` already holds a valid completed run for the same config."""
+def _try_load_completed(run_dir: Path, expected_cfg_sha: str, verify_manifest_fn,
+                        expected_commit: str | None = None) -> dict | None:
+    """Return the verified manifest if ``run_dir`` already holds a valid completed run for the same config (and, when
+    ``expected_commit`` is given, the same code commit: Wave 12 / audit P8, so one session never mixes commits)."""
     manifest_path = run_dir / "run_manifest.json"
     if not manifest_path.exists():
         return None
@@ -123,6 +125,8 @@ def _try_load_completed(run_dir: Path, expected_cfg_sha: str, verify_manifest_fn
         return None
     if m.get("status") != "completed" or m.get("config_sha256") != expected_cfg_sha:
         return None
+    if expected_commit is not None and (m.get("git") or {}).get("commit") != expected_commit:
+        return None  # same config, different code: rerun (the old folder is archived) instead of reusing it
     if verify_manifest_fn(m, run_dir):
         return None
     return m
@@ -210,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
         entry["run_name"] = cfg.run.name
         run_dir = session_dir / cfg.run.name
         if args.resume and run_dir.exists():
-            existing = _try_load_completed(run_dir, config_sha256(cfg), verify_manifest)
+            existing = _try_load_completed(run_dir, config_sha256(cfg), verify_manifest, bundle["git_commit"])
             if existing is not None:
                 manifests[cfg.run.name] = existing
                 entry.update(status="completed", returncode=0, seconds=0.0, resumed=True)

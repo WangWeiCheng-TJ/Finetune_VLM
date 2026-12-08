@@ -29,6 +29,10 @@ moves k source-image groups of every held-out type into train for the few-shot o
 native VLM run fine-tunes LoRA on the q_proj / v_proj layers of its language model (``src/engine/native_trainer.py``)
 and then needs a ``train`` section; absent (``baseline_native_vlm_zero.yaml``), the run stays zero-shot and must not
 carry ``train``.
+
+Wave 12 adds two optional fields from the fp16 / engineering audit, both absent from every existing YAML so their
+``config_sha256`` values stay the same: ``train.fp16_scaler`` (GradScaler ``init_scale`` / ``growth_interval``; absent
+under fp16 means ``FP16_SCALER_DEFAULT``) and ``run.deterministic`` (absent = false).
 """
 from __future__ import annotations
 
@@ -76,6 +80,9 @@ RUN = {
     "seed": F("int"),
     "sanity": F("str", choices=("none", "permuted_captions")),
     "deviated_from": F("str", nullable=True),
+    # Wave 12 (audit P4): absent = false; true turns on torch.use_deterministic_algorithms for the whole run, and an
+    # op without a deterministic kernel then raises (switch the config, e.g. llm.attn_implementation: eager)
+    "deterministic": F("bool", optional=True),
 }
 DATA = {
     "source": F("str", choices=("mmad",)),
@@ -222,9 +229,18 @@ TRAIN = {
     "grad_clip": F("float"),
     "precision": F("str", choices=("fp32", "bf16", "fp16")),
     "max_overflow_skips": F("int"),
+    # Wave 12 (audit P1): GradScaler settings under precision=fp16; absent = FP16_SCALER_DEFAULT, inert under bf16/fp32
+    "fp16_scaler": F("section", optional=True, schema={
+        "init_scale": F("float"),
+        "growth_interval": F("int"),
+    }),
     "select_by": F("str", choices=("val_loss", "last")),
     "log_every": F("int"),
 }
+# Audit F1: torch's default init_scale 2**16 is 8-32x too high for the stitched fp16 decoder backward (21 early
+# skips on six T4 runs, all at steps 2-54). 4096 = 2**12 is where three of the five stitched runs settled; growth
+# 2000 is torch's default. The resolved values are written to every run's metrics (``train.grad_scaler``).
+FP16_SCALER_DEFAULT = {"init_scale": 4096.0, "growth_interval": 2000}
 EVAL = {
     "split": F("str", choices=("test", "val")),
     "batch_size": F("int"),
@@ -515,6 +531,11 @@ def _cross_checks(c: dict) -> None:
 
     if "native_vlm" in c:
         _native_lora_checks(c)
+
+    if "train" in c and "fp16_scaler" in c["train"]:
+        sc = c["train"]["fp16_scaler"]
+        if not (math.isfinite(sc["init_scale"]) and sc["init_scale"] > 0) or sc["growth_interval"] < 1:
+            raise ConfigError("train.fp16_scaler needs a finite init_scale > 0 and growth_interval >= 1")
 
     if "llm" in c:
         llm = c["llm"]

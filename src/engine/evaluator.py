@@ -8,7 +8,10 @@ Text metrics use lower-cased ``[a-z0-9]+`` word tokens:
   the reference caption's keywords in the generated caption, and precision of the generated ones.
 
 Letter tasks (``classify``, ``mcq``) are scored by next-token log-probabilities restricted to the
-sample's option letters, so there is no answer parsing step that could fail or be lenient. Each
+sample's option letters, so there is no answer parsing step that could fail or be lenient. The output
+head runs in float32 for this readout (``stitched_vlm.fp32_head_logits``, Wave 12): under bf16 the head's own
+matmul quantises option logits to a 0.125 grid, and exact ties go to the lowest letter. Each letter metric also
+reports ``n_logit_ties``, the samples whose top option log-prob is shared by two or more letters. Each
 letter metric is reported with the score a constant guesser would reach on the same samples,
 because a blind LLM can reach exactly that floor: the majority class for ``classify``, and per MCQ
 type both the most frequent answer letter and the most frequent answer *text*. MMAD shuffles the
@@ -217,10 +220,19 @@ class NativeVLMScorer:
     def letter_scores(self, samples: list[dict], visual_override: str | None = None) -> dict[str, dict]:
         if visual_override is not None:
             raise ValueError("visual_override is not supported for the native VLM baseline")
+        from src.models.stitched_vlm import fp32_head_logits
+
         out = {}
         for s in samples:
-            logits = self.model(**self._inputs(s)).logits[0, -1].float()
-            logp = torch.log_softmax(logits, dim=-1)
+            head_in = []  # the lm_head input of this forward pass, re-read below in fp32 (Wave 12, audit P6)
+            handle = self.model.lm_head.register_forward_pre_hook(lambda _m, args: head_in.append(args[0]))
+            try:
+                self.model(**self._inputs(s))
+            finally:
+                handle.remove()
+            if len(head_in) != 1:
+                raise RuntimeError(f"expected one lm_head call per forward pass, got {len(head_in)}")
+            logp = torch.log_softmax(fp32_head_logits(self.model.lm_head, head_in[0][0, -1]), dim=-1)
             out[s["sample_id"]] = {k: float(logp[self.letter_ids[k]]) for k in s["options"]}
         return out
 
@@ -258,6 +270,12 @@ def pick_letter(scores: dict[str, float]) -> str:
     return max(sorted(scores), key=lambda k: scores[k])  # sorted() makes ties deterministic (lowest letter)
 
 
+def is_logit_tie(scores: dict[str, float]) -> bool:
+    """True when two or more letters share the top log-prob exactly, i.e. ``pick_letter`` decided by letter order."""
+    top = max(scores.values())
+    return sum(v == top for v in scores.values()) > 1
+
+
 def evaluate_samples(scorer, samples: list[dict], eval_cfg) -> tuple[dict, list[dict]]:
     """Run every task present in ``samples``; returns (metrics, per-sample predictions)."""
     metrics: dict = {"n_samples": {}}
@@ -281,6 +299,7 @@ def evaluate_samples(scorer, samples: list[dict], eval_cfg) -> tuple[dict, list[
         items = by_task[task]
         scores = scorer.letter_scores(items)
         preds = {sid: pick_letter(sc) for sid, sc in scores.items()}
+        n_ties = sum(is_logit_tie(sc) for sc in scores.values())
         metrics["n_samples"][task] = len(scores)
         if task == "classify":
             y_true = [s["label"] for s in items]
@@ -293,6 +312,7 @@ def evaluate_samples(scorer, samples: list[dict], eval_cfg) -> tuple[dict, list[
                 "macro_f1": macro_f1(y_true, y_pred, labels), "accuracy": accuracy(y_true, y_pred),
                 "anomaly_accuracy": accuracy([s["is_anomalous"] for s in items], anomalous_pred),
                 "majority_class_accuracy": Counter(y_true).most_common(1)[0][1] / len(y_true),
+                "n_logit_ties": n_ties,
             }
             n_unseen = sum(s["answer"] is None for s in items)
             if n_unseen:
@@ -311,7 +331,8 @@ def evaluate_samples(scorer, samples: list[dict], eval_cfg) -> tuple[dict, list[
                                                                    for k, c in sorted(answers.items())},
                               "constant_text_accuracy_by_type": {k: c.most_common(1)[0][1] / sum(c.values())
                                                                  for k, c in sorted(answer_texts.items())},
-                              "n_by_type": {k: len(v) for k, v in sorted(per_type.items())}}
+                              "n_by_type": {k: len(v) for k, v in sorted(per_type.items())},
+                              "n_logit_ties": n_ties}
         for s in items:
             predictions.append({"sample_id": s["sample_id"], "task": task, "label": s["label"],
                                 "mcq_type": s["mcq_type"], "answer": s["answer"], "predicted": preds[s["sample_id"]],

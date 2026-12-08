@@ -38,7 +38,7 @@ import torch
 from torch import nn
 
 from src.engine.evaluator import native_messages
-from src.engine.trainer import lr_lambda
+from src.engine.trainer import lr_lambda, make_grad_scaler
 from src.models.freeze_guard import assert_no_frozen_grads, changed_tensors, freeze_audit, tensor_fingerprints
 from src.models.lora import LoRALinear, inject_lora, is_lora_param, load_lora_state, lora_state_dict
 
@@ -187,7 +187,7 @@ def train_native_vlm_lora(model, processor, train_samples: list[dict], val_sampl
     warmup = int(train_cfg.warmup_ratio * total_steps)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, partial(lr_lambda, total=total_steps, warmup=warmup, scheduler=train_cfg.scheduler))
-    scaler = torch.amp.GradScaler(model.device.type, enabled=precision == "fp16")
+    scaler, scaler_settings = make_grad_scaler(model.device.type, train_cfg)  # Wave 12: shared fp16 settings
     gen = torch.Generator().manual_seed(seed)
 
     history, step_log, best_val, best_state, overflow_skips, step = [], [], math.inf, None, 0, 0
@@ -235,7 +235,8 @@ def train_native_vlm_lora(model, processor, train_samples: list[dict], val_sampl
                     raise FloatingPointError(f"non-finite LoRA weights {bad[:3]} after step {step}")
                 step += 1
                 rec = {"step": step, "epoch": epoch, "loss": sum(window) / len(window), "lr": lr_used,
-                       "grad_norm": grad_norm if math.isfinite(grad_norm) else None, "skipped": bool(skipped)}
+                       "grad_norm": grad_norm if math.isfinite(grad_norm) else None, "skipped": bool(skipped),
+                       "loss_scale": scale_before}  # null under bf16 / fp32
                 step_log.append(rec)
                 if step_log_path is not None:
                     with open(step_log_path, "a", encoding="utf-8") as fh:
@@ -276,4 +277,4 @@ def train_native_vlm_lora(model, processor, train_samples: list[dict], val_sampl
     return {"history": history, "step_log": step_log, "optimizer_steps": step, "overflow_skips": overflow_skips,
             "samples_per_epoch": samples_per_epoch, "val_samples_per_epoch": val_samples_per_epoch,
             "best_val_nll": best_val if best_state is not None else None, "lora_modules": wrapped,
-            "freeze_audit": audit}
+            "freeze_audit": audit, "grad_scaler": scaler_settings}

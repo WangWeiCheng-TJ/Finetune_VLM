@@ -1,0 +1,22 @@
+You are working in d:\Github\Finetune_VLM (Windows PowerShell / Python at D:\Program\envs\pytorch\python.exe, ALWAYS set KMP_DUPLICATE_LIB_OK=TRUE when running pytest or torch).
+Note: Another parallel worker is currently writing read-only files into `.staging/wave11_paper_v2/`. Do NOT touch `.staging/wave10_docs*` or `.staging/wave11_paper_v2*`.
+
+Execute **Wave 12: Numerical Stability & Correctness Guardrails (Landing Track C Audit Patches)**:
+
+1. **Read `.staging/wave10_review/codebase_fp16_and_engineering_audit.md`** carefully, especially all unified-diff patch proposals (`P1` through `P8`).
+2. **Apply the clean, backwards-compatible, high-value patches** to `src/` (preserving 100% of existing APIs, existing config hashes in `configs/*.yaml`, and all 649 existing tests):
+   - **FP16 GradScaler Stability (`P1` + any safe fp16 guardrails)**: Configurable/safer `GradScaler` `init_scale` (default `4096.0` when `fp16` is active so T4 `fp16` avoids the 21 early-step overflow skips) without changing any existing `configs/*.yaml` files!
+   - **Log-Space Exact McNemar (`P5`)**: Upgrade `src/engine/unseen_eval.py` (and `scripts/error_forensics.py` if it also has exact McNemar) to compute exact two-sided McNemar p-values in log-space (`math.lgamma`), eliminating `OverflowError` for `b+c >= 1024` while matching existing small-n values to `< 1e-12` relative error!
+   - **BF16 MCQ Logit Tie Fix / Audit**: Cast MCQ option logits to `float32` before scoring/tie comparison and record `n_logit_ties` in MCQ evaluation diagnostics so `bf16`'s `0.125` quantization cannot silently bias ties toward option `A`!
+   - **Any other safe, non-breaking correctness/determinism patches from `P1–P8`** (skip any patch that would alter `configs/*.yaml` hashes or break backwards compatibility with existing result artifacts).
+3. **Write thorough unit tests (`tests/test_wave12_numerical_guardrails.py`)**:
+   - Test log-space exact McNemar against exact small-n reference (`b+c < 50`) to `< 1e-12` AND test large-n (`b=600, c=700`, `b+c=1300`) succeeds without `OverflowError`!
+   - Test `GradScaler` `init_scale` configuration for `fp16`.
+   - Test `bf16` MCQ logit float32 scoring & `n_logit_ties` diagnostic tracking.
+   - Test every other landed patch from `P1–P8`.
+4. **Full Verification & Clean Commit**:
+   - Run full `pytest` (`$env:KMP_DUPLICATE_LIB_OK="TRUE"; D:\Program\envs\pytorch\python.exe -m pytest`) — must pass 100%, 0 warnings!
+   - Run `D:\Program\envs\pytorch\python.exe scripts/verify_release.py` — must exit 0 with `n_problems: 0`!
+   - Verify `configs/*.yaml` are 100% untouched.
+   - Stage ONLY Wave 12 files (modified `src/`/`scripts/` files, `tests/test_wave12_numerical_guardrails.py`, `.staging/wave12_prompt.txt`) and commit cleanly as Wave 12!
+   - Reply with a concise table of which patches from `P1–P8` were landed (and why any were skipped), exact pytest count, and commit hash.

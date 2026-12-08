@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import traceback
@@ -69,12 +70,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SUMMARY_TOP_K = 3  # rows shown per category in batch_summary.md (presentation only)
 
 
-def set_seed(seed: int) -> None:
-    """Seed Python, NumPy and torch (CPU and every GPU) with ``run.seed``."""
+def set_seed(seed: int, deterministic: bool = False) -> None:
+    """Seed Python, NumPy and torch (CPU and every GPU) with ``run.seed``.
+
+    ``deterministic`` (``run.deterministic``, Wave 12 / audit P4) also turns on ``torch.use_deterministic_algorithms``
+    for the rest of the process: an op without a deterministic kernel then raises, and the fix is a config change
+    (e.g. ``llm.attn_implementation: eager``), never a caught exception."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # required by cuBLAS before the first matmul
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.benchmark = False
 
 
 def flat(d: dict, prefix: str = "") -> dict:
@@ -359,7 +368,7 @@ def run_stitch(cfg: Cfg, splits, records, image_root: Path, out_dir: Path, devic
              **{f"swap_delta_{mode}": v for mode, v in swap_deltas.items()})  # [S] per mode
     manifest.add_artifact("diagnostics_arrays", out_dir / "diagnostics_arrays.npz", out_dir)
     metrics_rec = {"eval": metrics, "train": {k: result[k] for k in ("history", "optimizer_steps", "overflow_skips",
-                                                                     "best_val_nll")},
+                                                                     "best_val_nll", "grad_scaler")},
                    "probe": {k: v for k, v in probe.items() if k not in PROBE_NOT_IN_METRICS}}
     if holdout is not None:  # Wave 6: four detectors locked on val normals, explanation checks, reading rules
         unseen, rows = run_unseen_eval(cfg, model, samples, preds, val_letters, probe, splits, holdout, image_root,
@@ -421,7 +430,7 @@ def run_native_lora(cfg: Cfg, model, processor, samples: dict, image_root: Path,
     manifest.add_artifact("train_steps", steps_path, out_dir)
     save_lora(model, out_dir / "lora.pt", meta)
     manifest.add_artifact("lora", out_dir / "lora.pt", out_dir)
-    return {**{k: result[k] for k in ("history", "optimizer_steps", "overflow_skips", "best_val_nll")},
+    return {**{k: result[k] for k in ("history", "optimizer_steps", "overflow_skips", "best_val_nll", "grad_scaler")},
             "n_lora_modules": len(result["lora_modules"])}
 
 
@@ -479,7 +488,7 @@ def run(cfg: Cfg, data_dir: str | Path, out_dir: str | Path, device: str, fetch:
                                            "config_diff": config_diff(original.to_dict(), cfg.to_dict())},
                                           ensure_ascii=False))
     try:
-        set_seed(cfg.run.seed)
+        set_seed(cfg.run.seed, deterministic="deterministic" in cfg.run and cfg.run.deterministic)
         records, data_manifest = prepare_dataset(cfg, data_dir, fetch)
         manifest.record_count("records", data_manifest["n_records"], len(records))
         splits, holdout = split_with_holdout(cfg, records)
