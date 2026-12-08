@@ -1,0 +1,24 @@
+You are working in d:\Github\Finetune_VLM in STRICT READ-ONLY mode with respect to all tracked repository files and git.
+IMPORTANT CONSTRAINTS:
+- Do NOT run `git commit`, `git add`, `pytest`, or modify ANY tracked file in the repository (another parallel worker is running Wave 10 in `scripts/`, `tests/`, and `README.md`).
+- ONLY write your outputs into `d:\Github\Finetune_VLM\.staging\wave10_review\`!
+
+Execute TWO deep, high-rigor deliverables:
+
+1. **`.staging/wave10_review/paper_peer_review_and_rebuttal.md`**:
+   - Read `.staging/wave10_docs/technical_paper_en.md` completely.
+   - Write **3 distinct, adversarial CVPR / IEEE T-SM peer reviews** (each with Summary, Major Weaknesses, Minor Issues, Questions for Authors, and Rating):
+     - **Reviewer 1 (TSMC / Semiconductor Fab Deployment Skeptic)**: attacks DS-MVTec vs real SEM/AOI domain gap, 10% FPR vs fab <1% overkill budget, single-image throughput/latency unmeasured, 3-shot onboarding operational cost.
+     - **Reviewer 2 (Multimodal / VLM Representation Researcher)**: attacks 69x visual/text norm ratio, why 2-stage InfoNCE+CE works vs LLaVA/BLIP-2 Q-Former literature, selection bias across 10+ stitched configs, 1.5B vs 3B parameter/compute accounting.
+     - **Reviewer 3 (Statistical Rigor & Reproducibility Auditor)**: attacks A100 bf16 vs T4 fp16 confound, Stage-1 10-epoch asymmetry, single-seed Rule 5 pending, LOO case-bank lower-bound leak, multiple-hypothesis testing across 15 categories and 5 rules.
+   - Follow with a thorough, honest, point-by-point **Author Rebuttal** citing exact verified numbers from the repo (never fabricating numbers) and a concrete **Submission-Readiness Revision Checklist**.
+
+2. **`.staging/wave10_review/codebase_fp16_and_engineering_audit.md`**:
+   - Read `src/models/projector.py`, `src/models/lora.py`, `src/engine/stage1_align.py`, `src/engine/trainer.py`, `src/engine/native_trainer.py`, `src/engine/unseen_eval.py`, `src/engine/case_rag.py`, and inspect `train_steps.jsonl` of the T4 `fp16` runs under `results/20261206-140023-hires518-2stage-lora/` and `results/20261207-*/` to inspect the exact steps where `fp16` overflow / GradScaler step-skips occurred!
+   - Produce a thorough engineering & numerical stability audit covering:
+     1. **Exact Root-Cause Diagnosis of T4 `fp16` Overflow**: trace which tensor/op overflows `65504` (e.g., Resampler QK^T, InfoNCE logits `/ tau`, `69x` visual token norm entering Qwen2.5-1.5B layers, or GradScaler init scale), citing exact line numbers and exact `train_steps.jsonl` step records.
+     2. **Concrete Minimal Unified-Diff Patch Proposals** (written inside the markdown report, NOT applied to files) to eliminate `fp16` overflow without breaking `bf16` or existing tests.
+     3. **Latency & VRAM Bottleneck Profile**: static FLOPs / memory / KV-cache analysis of our 64-token Resampler (224px vs 518px) vs native `Qwen2.5-VL-3B` dynamic visual tokens, plus a concrete `scripts/benchmark_latency.py` design spec.
+     4. **Code Quality, Edge-Case & Reproducibility Audit**: any subtle bugs, silent failure modes, or non-determinism risks across `src/` and `colab/`.
+
+When finished, reply with a concise summary of key findings from both reports and confirm zero tracked files were modified.
