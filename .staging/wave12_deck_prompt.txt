@@ -1,0 +1,30 @@
+You are working in d:\Github\Finetune_VLM in STRICT READ-ONLY mode with respect to all tracked repository files and git.
+IMPORTANT CONSTRAINTS:
+- Do NOT run `git commit`, `git add`, `pytest`, or modify ANY tracked file in the repository (Wave 12 worker is currently running in `src/`, `tests/`, and `README.md`).
+- ONLY write your outputs into `d:\Github\Finetune_VLM\.staging\wave12_marp_and_roadmap\`!
+
+Read these files:
+- `.staging/wave11_paper_v2/tsmc_executive_deck_zh.md`
+- `.staging/wave11_paper_v2/technical_paper_v2_en.md` (especially Appendix A GPU-only items)
+- `results/all_21_runs_comparison/macro_f1_vs_swap_dnll.png`, `per_category_f1_heatmap.png`, `stitched_vs_native_lora.png`, `unseen_escape_summary.png`
+- `results/all_21_runs_comparison/latency_profile.md`
+
+Produce THREE high-value deliverables in `.staging/wave12_marp_and_roadmap/`:
+
+1. **`.staging/wave12_marp_and_roadmap/build_offline_deck.py`** + generated **`.staging/wave12_marp_and_roadmap/tsmc_deck_offline.html`**:
+   - Write a clean Python builder script that parses `.staging/wave11_paper_v2/tsmc_executive_deck_zh.md` and embeds the 4 real PNG charts from `results/all_21_runs_comparison/` as base64 data URIs into a **100% self-contained, offline interactive 15-slide HTML presentation** (`tsmc_deck_offline.html`, zero external `http://`/`https://` resources!).
+   - Features in the HTML deck:
+     - Clean dark semiconductor-fab slide theme (16:9 responsive stage, crisp typography, KPI cards, clean tables).
+     - Keyboard navigation (`ArrowRight`/`Space`/`PageDown` next, `ArrowLeft`/`PageUp` prev, `Home`/`End`, `N` toggle collapsible Presenter Notes drawer, `F` fullscreen, `G` slide overview grid).
+     - Slide counter (`01 / 15`) and bottom progress bar.
+   - Run `D:\Program\envs\pytorch\python.exe .staging/wave12_marp_and_roadmap/build_offline_deck.py` and verify the generated HTML has all 15 slides, all 4 embedded charts, and zero external URLs.
+
+2. **`.staging/wave12_marp_and_roadmap/fair_gpu_retest_colab_plan.md`** (Traditional Chinese, strictly NO space between Chinese and English/numbers, NO banned AI words):
+   - A concrete, minimal-cost Colab GPU execution playbook to close ALL 4 remaining GPU-only reviewer items from Paper v2 Appendix A:
+     1. Same-hardware A100 `bf16` fair comparison (`baseline_native_vlm_lora` + `hires518_2stage_lora` + `unseen_lora`).
+     2. Multi-seed Rule 5 completion (`seed=1, 2` for Wave 6/6.5 `unseen_frozen` / `unseen_logical` / `fewshot3`, piped directly into `scripts/aggregate_multiseed.py`).
+     3. Stage-1 epoch ablation (`0 / 5 / 10` Stage-1 epochs) to isolate Stage-1 compute asymmetry.
+     4. Real GPU latency/VRAM profiling (`scripts/benchmark_latency.py --cuda-bench`) & `fp32` MCQ rescoring to close the `bf16` 0.125 tie bias.
+   - Include exact headless WSL2 `google-colab-cli` commands (`colab start`, `colab upload`, attached `colab exec --timeout 0`, per-run `colab download`, `colab stop`), estimated runtime and Colab compute-unit cost per experiment, and explicit priority tiers (Tier 1 Must-Run for Paper Submission vs Tier 2 Nice-to-Have).
+
+When finished, reply with exact file sizes, verification results of `tsmc_deck_offline.html`, and confirm zero tracked files were modified.
