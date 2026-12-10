@@ -10,7 +10,7 @@
 
 ## <a id="a1"></a>A1. Defect Presence precision / recall(native zero vs. LoRA)
 
-**狀態**:🟧 待驗證;script尚未寫測試;尚未commit。
+**狀態**:🟧 待驗證;script尚未寫測試;已commit(`536d3a4`)。
 
 ### 摘要
 
@@ -45,7 +45,7 @@
 | 2026-12-07 22:03 | wave7:native Qwen2.5-VL-3B + LoRA baseline | `ad26c60d0bd65a2a03ba7bf5fd9a7dcd1973cc68` |
 | 2026-12-08 02:51–05:08 | 跑`baseline_native_vlm_lora`(T4,fp16) | `ad26c60d`(bundle,clean) |
 | 2026-12-08 21:09 | 本分析時repo的HEAD | `80c2fc51f749bb0b36c7d7981d465d54f8bc7e6d` |
-| 2026-12-10 | 新增`scripts/defect_presence_prf.py`並跑出A1結果 | 尚未commit(working tree基於`80c2fc5`) |
+| 2026-12-10 | 新增`scripts/defect_presence_prf.py`並跑出A1結果 | 跑的時候working tree基於`80c2fc5`;之後commit於`536d3a4` |
 
 run的時間取自各自`run_manifest.json`的`started_at` / `finished_at`(原為UTC,上表已換成UTC+8)。
 
@@ -99,7 +99,7 @@ D:\Program\python.exe scripts/defect_presence_prf.py --mmad-json <mmad.json路�
 
 ## <a id="a2"></a>A2. 每個object的偵測與瑕疵類型辨識(native zero vs. LoRA)
 
-**狀態**:🟧 待驗證;script尚未寫測試;尚未commit。
+**狀態**:🟧 待驗證;script尚未寫測試;已commit(`536d3a4`)。
 
 ### 摘要
 
@@ -139,7 +139,7 @@ D:\Program\python.exe scripts/defect_presence_prf.py --mmad-json <mmad.json路�
 | 2026-12-01 17:41–18:00 | 跑`baseline_native_vlm_zero__bf16`(L4,bf16 overlay) | `8f4e2e2f506bd38bee3eea9c488603a8ec7030cb` |
 | 2026-12-08 02:51–05:08 | 跑`baseline_native_vlm_lora`(T4,fp16) | `ad26c60d0bd65a2a03ba7bf5fd9a7dcd1973cc68` |
 | 2026-12-08 21:09 | 本分析時repo的HEAD | `80c2fc51f749bb0b36c7d7981d465d54f8bc7e6d` |
-| 2026-12-10 12:27 | 新增`scripts/per_object_breakdown.py`並跑出A2結果 | 尚未commit(working tree基於`80c2fc5`) |
+| 2026-12-10 12:27 | 新增`scripts/per_object_breakdown.py`並跑出A2結果 | 跑的時候working tree基於`80c2fc5`;之後commit於`536d3a4` |
 
 ### 輸入
 
@@ -204,7 +204,7 @@ class avg=15個object不加權平均;type acc排除只有1種瑕疵類型的toot
 
 ## <a id="a3"></a>A3. `baseline_native_vlm_lora`的training curve
 
-**狀態**:🟧 待驗證;script尚未寫測試;尚未commit。
+**狀態**:🟧 待驗證;script尚未寫測試;已commit(`536d3a4`)。
 
 ### 摘要
 
@@ -227,7 +227,7 @@ RQ2.1 Theory 1的結論依賴LoRA有沒有訓練到位;需要看訓了幾個epoc
 | 時間(UTC+8) | 事件 | commit |
 |---|---|---|
 | 2026-12-08 02:51–05:08 | 跑`baseline_native_vlm_lora`(T4,fp16) | `ad26c60d0bd65a2a03ba7bf5fd9a7dcd1973cc68` |
-| 2026-12-10 | 新增`scripts/plot_train_curve.py`並產生圖 | 尚未commit(working tree基於`80c2fc5`) |
+| 2026-12-10 | 新增`scripts/plot_train_curve.py`並產生圖 | 跑的時候working tree基於`80c2fc5`;之後commit於`536d3a4` |
 
 ### 重跑
 
@@ -317,7 +317,7 @@ D:\Program\python.exe scripts/plot_train_curve.py results/20261207-185142-w7_nat
 
 ## <a id="a5"></a>A5. Stitch run的偵測與辨識(兩層指標)
 
-**狀態**:🟧 待驗證;沿用A1、A2的script(只改了per_object_breakdown加pooled type acc),尚未commit。
+**狀態**:🟧 待驗證;沿用A1、A2的script(只改了per_object_breakdown加pooled type acc),已commit(`536d3a4`)。
 
 ### 摘要
 
@@ -347,7 +347,7 @@ D:\Program\python.exe scripts/plot_train_curve.py results/20261207-185142-w7_nat
 | 2026-12-06 13:34、13:47起 | wave4:resampler_2stage、resampler_hires518_2stage(A100,bf16) | `42e2a42c` |
 | 2026-12-06 14:39、14:53起 | wave5:resampler_lora、resampler_2stage_lora(A100,bf16) | `765b102d` |
 | 2026-12-06 22:00起 | resampler_hires518_2stage_lora(T4,fp16) | `0ba42198` |
-| 2026-12-10 | 套用A1 / A2 script,跑出A5結果 | 尚未commit(working tree基於`80c2fc5`) |
+| 2026-12-10 | 套用A1 / A2 script,跑出A5結果 | 跑的時候working tree基於`80c2fc5`;之後commit於`536d3a4` |
 
 run的時間取自各自manifest的`started_at`(UTC換成UTC+8)。
 
