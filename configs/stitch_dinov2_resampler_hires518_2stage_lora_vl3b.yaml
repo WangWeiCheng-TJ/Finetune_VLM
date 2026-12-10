@@ -1,0 +1,159 @@
+# 最終王牌組合：518px(37x37=1369個patch) + 64-token Cross-Attention Resampler + 兩階段對齊 + LLM-LoRA(r=8)。
+# 結合Wave 4最強的518px 2-stage(Macro-F1 0.567、異常判定0.950/0.967)與Wave 5最強的224px 2-stage LoRA(Macro-F1 0.641、MCQ 0.881、ROUGE-L 0.654)。
+# 與stitch_dinov2_resampler_2stage_lora.yaml只差vision.image_size；與stitch_dinov2_resampler_hires518_2stage.yaml只差llm.lora。
+run:
+  name: stitch_dinov2_resampler_hires518_2stage_lora_vl3b
+  kind: stitch
+  backend: hf
+  seed: 0
+  sanity: none
+  deviated_from: null
+
+data:
+  source: mmad
+  hf_repo_id: jiang-cc/MMAD
+  hf_revision: 13e5c0e403fb9c9a09babfab20027bc03736fb97  # MMAD main on 2026-12-01
+  annotation_file: mmad.json
+  # 與MMAD官方LEADERBOARD.md公布的修正版mmad.json相同(8366 queries / 39670 questions，2026-12-01下載實測)
+  annotation_sha256: c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143
+  subset: DS-MVTec
+  archive_file: DS-MVTec.zip
+  archive_sha256: 1b0ff7b548021e977a755b02167c069dc03e701718d4436e635071f7e1f899f3
+  categories: [bottle, cable, capsule, carpet, grid, hazelnut, leather, metal_nut, pill, screw, tile, toothbrush,
+               transistor, wood, zipper]
+  max_images_per_label: null
+  selection_seed: 0
+  caption_source: ds_captions_xlsx
+  caption_file: DS-MVTec/captions.xlsx
+  normal_caption: "No defect is visible on the object."
+  tasks: [caption, classify, mcq]
+  mcq_types: [Anomaly Detection, Defect Classification, Defect Localization, Defect Description]
+
+split:
+  group_key: source_image
+  ratios: {train: 0.6, val: 0.2, test: 0.2}
+  seed: 0
+  k_shot: null
+
+vision:
+  family: dinov2
+  model_id: facebook/dinov2-with-registers-base
+  revision: main
+  image_size: 518            # 37x37 patch grid (DINOv2預訓練解析度)，Resampler一樣輸出64個token
+  image_mean: [0.485, 0.456, 0.406]
+  image_std: [0.229, 0.224, 0.225]
+  resample: bicubic
+  keep_cls: false
+  keep_registers: false
+  patch_pool: 1
+  dtype: float16
+
+projector:
+  kind: cross_attn_resampler # 64個query對1369個DINOv2 patch做1層cross-attention + FFN，約6.0M參數(5,960,448)
+  hidden_dim: 2048           # FFN寬度(與主實驗MLP的hidden相同)
+  activation: gelu
+  merge_factor: null
+  pre_norm: false
+  output_norm: none          # 不做norm對齊，讓diagnostics看到原始norm比
+  resampler:
+    num_queries: 64          # 8x8個query anchor：不論輸入grid多大，送進LLM的都是64個token(Flamingo也是64)
+    num_layers: 1            # Qwen-VL的adapter同樣只有一層cross-attention
+    num_heads: 12            # 每個head 64維
+    width: 768               # query與attention的寬度，等於DINOv2 hidden，key/value不另外投影
+    pos_embed: sincos_2d     # key加patch中心、query加8x8 anchor的2D sin-cos(同一座標系)；value不加位置
+
+llm:
+  model_id: Qwen/Qwen2.5-VL-3B-Instruct
+  revision: main
+  load_mode: qwen25_vl_text
+  submodule: null
+  trust_remote_code: false
+  dtype: float16             # Colab T4不支援bf16；L4/A100/G4改bfloat16並把train.precision改bf16，記入deviations
+  load_in_4bit: false
+  attn_implementation: sdpa
+  lora:                      # Stage 1凍結LoRA，Stage 2合訓q_proj/v_proj，base權重100% SHA256凍結稽核
+    rank: 8
+    alpha: 16.0
+    dropout: 0.05
+    target_modules: [q_proj, v_proj]
+    lr: 1.0e-4
+
+prompt:
+  system: "You are an industrial visual inspection assistant."
+  caption_question: "Describe the defect in this image. If there is no defect, say so."
+  classify_question: "Which defect type does this image show?\n{options}\nAnswer with the option letter only."
+  mcq_question: "{question}\n{options}\nAnswer with the option letter only."
+  option_format: "{letter}. {text}"
+
+chat:
+  template: "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n<image>\n{question}<|im_end|>\n<|im_start|>assistant\n"
+  image_placeholder: "<image>"
+  answer_suffix: "<|im_end|>"
+  max_length: 1024
+
+train:
+  epochs: 2
+  batch_size: 4
+  grad_accum: 4
+  lr: 5.0e-4
+  weight_decay: 0.0
+  warmup_ratio: 0.03
+  scheduler: cosine
+  grad_clip: 1.0
+  precision: fp16
+  max_overflow_skips: 50
+  select_by: val_loss
+  log_every: 20
+
+align:
+  stage1:
+    epochs: 10
+    batch_size: 64
+    lr: 1.0e-3
+    weight_decay: 0.0
+    warmup_ratio: 0.05
+    scheduler: cosine
+    grad_clip: 1.0
+    contrastive_weight: 1.0
+    cls_weight: 1.0
+    temperature: 0.07
+    select_by: val_loss
+    log_every: 5
+  stage2:
+    aux_contrastive_weight: 0.1
+    aux_cosine_weight: 0.0
+    aux_cls_weight: 0.1
+
+eval:
+  split: test
+  batch_size: 8
+  gen_batch_size: 8
+  caption_max_new_tokens: 96
+  keywords:
+    location: [top, bottom, left, right, upper, lower, center, centre, middle, edge, corner, side, inner, outer,
+               front, back, head, neck, tip, rim, border, interior, surface]
+    morphology: [broken, break, breakage, crack, scratch, hole, cut, bent, poke, squeeze, squeezed, contamination,
+                 color, glue, oil, rough, thread, misplaced, missing, flip, liquid, print, imprint, split, damaged,
+                 manipulated, stroke, frayed]
+
+diagnostics:
+  n_images: 96
+  swap_modes: [normal, different_label, random, zero]
+  swap_seed: 0
+  thresholds:
+    norm_ratio_low: 0.1
+    norm_ratio_high: 10.0
+    collapse_cosine: 0.9
+    swap_delta_nll_min: 0.05
+    flip_rate_min: 0.1
+    probe_good_macro_f1: 0.5
+    projector_gap_macro_f1: 0.15
+
+probe:
+  kind: ridge
+  pooling: [cls, mean, max]
+  lambdas: [0.1, 1.0, 10.0, 100.0, 1000.0]
+  standardize: true
+  std_eps: 1.0e-6
+  logistic_max_iter: 1000
+  feature_batch_size: 32

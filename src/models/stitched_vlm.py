@@ -24,9 +24,18 @@ Two backends: ``hf`` loads public checkpoints by id; ``tiny_random`` builds the 
 """
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers import (
+    AutoTokenizer,
+    Qwen2Config,
+    Qwen2ForCausalLM,
+    Qwen2_5_VLConfig,
+    Qwen2_5_VLForConditionalGeneration,
+)
 
 from src.config import Cfg
 from src.data.defect_dataset import IGNORE_INDEX, IMAGE_TOKEN_ID
@@ -360,11 +369,189 @@ def load_hf_vision(cfg: Cfg, attn_implementation: str | None = None):
     return model, model.config.patch_size, regs, info
 
 
+_TEXT_CFG_FIELDS = (
+    "vocab_size",
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "hidden_act",
+    "max_position_embeddings",
+    "initializer_range",
+    "rms_norm_eps",
+    "use_cache",
+    "tie_word_embeddings",
+    "rope_theta",
+    "use_sliding_window",
+    "sliding_window",
+    "max_window_layers",
+    "attention_dropout",
+    "bos_token_id",
+    "eos_token_id",
+    "pad_token_id",
+)
+
+
+def qwen25_vl_text_from_vl(vl_model: nn.Module, attn_implementation: str = "sdpa") -> nn.Module:
+    """Extract ``model.language_model`` + ``lm_head`` from a Qwen2.5-VL checkpoint into a plain ``Qwen2ForCausalLM``.
+
+    Omits ``rope_scaling`` (M-RoPE) because 1D sequences in M-RoPE reduce identically to standard 1D RoPE;
+    all weights are loaded with ``strict=True`` and checked for finiteness.
+    """
+    inner = getattr(vl_model, "model", None)
+    if getattr(inner, "language_model", None) is None or getattr(vl_model, "lm_head", None) is None:
+        raise TypeError("vl_model must expose model.language_model and lm_head")
+    text_cfg = getattr(vl_model.config, "text_config", None)
+    if text_cfg is None:
+        text_cfg = vl_model.config
+    kwargs = {k: getattr(text_cfg, k) for k in _TEXT_CFG_FIELDS if hasattr(text_cfg, k)}
+    qwen2_cfg = Qwen2Config(**kwargs)
+    qwen2 = Qwen2ForCausalLM._from_config(qwen2_cfg, attn_implementation=attn_implementation)
+    qwen2 = qwen2.to(inner.language_model.embed_tokens.weight.dtype)
+    qwen2.model.load_state_dict(inner.language_model.state_dict(), strict=True)
+    qwen2.lm_head.load_state_dict(vl_model.lm_head.state_dict(), strict=True)
+    if qwen2_cfg.tie_word_embeddings:
+        qwen2.tie_weights()
+        assert qwen2.get_output_embeddings().weight.data_ptr() == qwen2.get_input_embeddings().weight.data_ptr()
+    for name, p in qwen2.state_dict().items():
+        if not torch.isfinite(p).all():
+            raise ValueError(f"non-finite weights in {name}")
+    return qwen2
+
+
+def load_qwen25_vl_text_as_qwen2(
+    model_id: str,
+    revision: str,
+    dtype: torch.dtype,
+    attn_implementation: str,
+    trust_remote_code: bool,
+    load_in_4bit: bool,
+    device: str,
+) -> tuple[nn.Module, Any, dict]:
+    """Load a HuggingFace Qwen2.5-VL checkpoint, extract its text decoder into ``Qwen2ForCausalLM``, and drop ``visual``."""
+    if load_in_4bit:
+        raise ValueError("llm.load_in_4bit is not supported for load_mode=qwen25_vl_text")
+    vl = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        model_id,
+        revision=revision,
+        dtype=dtype,
+        attn_implementation=attn_implementation,
+        trust_remote_code=trust_remote_code,
+    )
+    commit = getattr(vl.config, "_commit_hash", None)
+    llm = qwen25_vl_text_from_vl(vl, attn_implementation=attn_implementation)
+    del vl
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id, revision=revision, trust_remote_code=trust_remote_code
+    )
+    assert tokenizer.pad_token_id is not None
+    return llm, tokenizer, {"model_id": model_id, "revision": revision, "commit": commit}
+
+
+def patchify_qwen25_vl(pixel_values, patch_size=14, temporal_patch_size=2, merge_size=2):
+    """Patchify still images ``[B, 3, H, W]`` into Qwen2.5-VL's ``(N_patches, 3*T*P*P)`` layout and ``grid_thw [B, 3]``."""
+    if pixel_values.ndim != 4:
+        raise ValueError(f"pixel_values must be [B, C, H, W], got ndim={pixel_values.ndim}")
+    b, c, h, w = pixel_values.shape
+    if c != 3:
+        raise ValueError(f"expected 3 channels, got {c}")
+    unit = patch_size * merge_size
+    if h % unit != 0 or w % unit != 0:
+        raise ValueError(f"H and W must be divisible by {unit}, got {h}x{w}")
+    grid_t = 1
+    grid_h = h // patch_size
+    grid_w = w // patch_size
+    x = pixel_values.unsqueeze(1).repeat(1, temporal_patch_size, 1, 1, 1)
+    x = x.reshape(
+        b, grid_t, temporal_patch_size, c,
+        grid_h // merge_size, merge_size, patch_size,
+        grid_w // merge_size, merge_size, patch_size,
+    )
+    x = x.permute(0, 1, 4, 7, 5, 8, 3, 2, 6, 9)
+    patches = x.reshape(b * grid_t * grid_h * grid_w, c * temporal_patch_size * patch_size * patch_size)
+    grid_thw = torch.tensor([[grid_t, grid_h, grid_w]] * b, dtype=torch.long, device=pixel_values.device)
+    return patches, grid_thw
+
+
+class Qwen25VLVisionTower(nn.Module):
+    """Frozen wrapper around Qwen2.5-VL's ``model.visual`` (post-merger tokens) matching ``VisionTower.forward_all``."""
+
+    def __init__(self, visual, patch_size, temporal_patch_size, merge_size):
+        super().__init__()
+        self.model = visual
+        self.patch_size = patch_size
+        self.temporal_patch_size = temporal_patch_size
+        self.merge_size = merge_size
+
+    def forward_all(self, pixel_values):
+        patches_flat, grid_thw = patchify_qwen25_vl(
+            pixel_values, self.patch_size, self.temporal_patch_size, self.merge_size
+        )
+        b = pixel_values.shape[0]
+        grid_h = int(grid_thw[0, 1])
+        grid_w = int(grid_thw[0, 2])
+        gh = grid_h // self.merge_size
+        gw = grid_w // self.merge_size
+        n_merged = gh * gw
+        tokens = self.model(patches_flat, grid_thw=grid_thw)
+        if tokens.ndim != 2 or tokens.shape[0] != b * n_merged:
+            raise ValueError(f"unexpected vision output shape {tuple(tokens.shape)}, expected ({b * n_merged}, D)")
+        d = tokens.shape[-1]
+        tokens = tokens.reshape(b, n_merged, d)
+        if not torch.isfinite(tokens).all():
+            raise FloatingPointError("non-finite values in Qwen2.5-VL vision tokens")
+        return tokens.mean(dim=1), tokens.new_empty(b, 0, d), tokens, (gh, gw)
+
+    def forward(self, pixel_values):
+        return self.forward_all(pixel_values)[2]
+
+
+def build_tiny_qwen25_vl_vision(cfg):
+    """Tiny random Qwen2.5-VL ``model.visual`` sized from ``cfg.tiny`` for offline CPU probe tests."""
+    t = cfg.tiny
+    torch.manual_seed(cfg.run.seed)
+    patch_size = t.patch_size
+    config = Qwen2_5_VLConfig(
+        text_config={
+            "vocab_size": 100,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]},
+        },
+        vision_config={
+            "depth": t.vision_layers,
+            "hidden_size": t.vision_hidden,
+            "intermediate_size": t.vision_hidden * 2,
+            "num_heads": t.vision_heads,
+            "out_hidden_size": t.vision_hidden,
+            "patch_size": patch_size,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "window_size": patch_size * 2,
+            "fullatt_block_indexes": [t.vision_layers - 1],
+        },
+    )
+    m = Qwen2_5_VLForConditionalGeneration(config)
+    visual = m.model.visual
+    del m
+    info = {"model_id": "tiny-random-qwen25-vl-vision", "revision": None, "commit": None}
+    return visual, patch_size, 2, 2, info
+
+
 def load_hf_llm(cfg: Cfg, device: str):
     """Causal LM (or the language submodule of a VLM) + tokenizer at ``llm.revision``; 4-bit if configured."""
     from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
     m = cfg.llm
+    if m.load_mode == "qwen25_vl_text":
+        return load_qwen25_vl_text_as_qwen2(
+            m.model_id, m.revision, DTYPES[m.dtype], m.attn_implementation,
+            m.trust_remote_code, m.load_in_4bit, device,
+        )
     kwargs = dict(revision=m.revision, dtype=DTYPES[m.dtype], attn_implementation=m.attn_implementation,
                   trust_remote_code=m.trust_remote_code)
     if m.load_in_4bit:
@@ -385,14 +572,31 @@ def load_hf_llm(cfg: Cfg, device: str):
     return llm, tokenizer, {"model_id": m.model_id, "revision": m.revision, "commit": commit}
 
 
-def build_vision_tower(cfg: Cfg, device: str, attn_implementation: str | None = None) -> tuple[VisionTower, int, dict]:
+def build_vision_tower(cfg: Cfg, device: str, attn_implementation: str | None = None) -> tuple[nn.Module, int, dict]:
     """Frozen vision tower on ``device``; returns ``(tower, tokens per image, info)``."""
+    v = cfg.vision
+    if v.family == "qwen25_vl":
+        if cfg.run.backend == "tiny_random":
+            visual, patch, tpatch, merge, info = build_tiny_qwen25_vl_vision(cfg)
+            visual.to(DTYPES[v.dtype])
+        else:
+            vl = Qwen2_5_VLForConditionalGeneration.from_pretrained(v.model_id, revision=v.revision, dtype=DTYPES[v.dtype])
+            vc = vl.config.vision_config
+            visual = vl.model.visual
+            patch, tpatch, merge = vc.patch_size, vc.temporal_patch_size, vc.spatial_merge_size
+            info = {"model_id": v.model_id, "revision": v.revision, "commit": getattr(vl.config, "_commit_hash", None)}
+            del vl
+        tower = Qwen25VLVisionTower(visual, patch, tpatch, merge)
+        n_visual = (v.image_size // (patch * merge)) ** 2
+        freeze(tower)
+        tower.to(device)
+        assert_frozen(tower, "vision")
+        return tower, n_visual, info
     if cfg.run.backend == "tiny_random":
         vision_model, patch, regs, info = build_tiny_vision(cfg, attn_implementation)
         vision_model.to(DTYPES[cfg.vision.dtype])
     else:
         vision_model, patch, regs, info = load_hf_vision(cfg, attn_implementation)
-    v = cfg.vision
     if v.keep_registers and regs == 0:
         raise ValueError("vision.keep_registers=true but the checkpoint has no register tokens")
     tower = VisionTower(vision_model, patch, regs, v.keep_cls, v.keep_registers, v.patch_pool)

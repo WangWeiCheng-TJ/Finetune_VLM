@@ -120,7 +120,7 @@ SPLIT = {
     "holdout_defects": F("section", nullable=True, optional=True, schema=HOLDOUT),
 }
 VISION = {
-    "family": F("str", choices=("dinov2",)),
+    "family": F("str", choices=("dinov2", "qwen25_vl")),
     "model_id": F("str"),
     "revision": F("str"),
     "image_size": F("int"),
@@ -197,7 +197,7 @@ LORA = {  # low-rank adapters on named nn.Linear layers of the frozen LLM; base 
 LLM = {
     "model_id": F("str"),
     "revision": F("str"),
-    "load_mode": F("str", choices=("causal_lm", "vlm_submodule")),
+    "load_mode": F("str", choices=("causal_lm", "vlm_submodule", "qwen25_vl_text")),
     "submodule": F("str", nullable=True),
     "trust_remote_code": F("bool"),
     "dtype": F("str", choices=DTYPES),
@@ -451,6 +451,15 @@ def _cross_checks(c: dict) -> None:
             raise ConfigError("vision.image_mean/image_std need exactly 3 values")
         if v["patch_pool"] < 1:
             raise ConfigError("vision.patch_pool must be >= 1")
+        if v["family"] == "qwen25_vl":
+            if kind != "linear_probe":
+                raise ConfigError("vision.family=qwen25_vl is only supported for run.kind=linear_probe")
+            if v["keep_cls"] or v["keep_registers"] or v["patch_pool"] != 1:
+                raise ConfigError("vision.family=qwen25_vl requires keep_cls=false, keep_registers=false, patch_pool=1")
+            if v["image_size"] % 28 != 0:
+                raise ConfigError("vision.family=qwen25_vl requires image_size divisible by 28 (14px patch x 2x2 merge)")
+            if "probe" in c and "cls" in c["probe"]["pooling"]:
+                raise ConfigError("vision.family=qwen25_vl has no CLS token: remove 'cls' from probe.pooling")
 
     if "projector" in c:
         p = c["projector"]
@@ -546,6 +555,8 @@ def _cross_checks(c: dict) -> None:
                 f"train.precision={c['train']['precision']} does not match llm.dtype={llm['dtype']}")
         if llm["load_in_4bit"] and run["backend"] != "hf":
             raise ConfigError("llm.load_in_4bit is only available with run.backend=hf")
+        if llm["load_in_4bit"] and llm["load_mode"] == "qwen25_vl_text":
+            raise ConfigError("llm.load_in_4bit is not supported for llm.load_mode=qwen25_vl_text")
         if "lora" in llm:
             _lora_checks(llm["lora"], "llm.lora")
 

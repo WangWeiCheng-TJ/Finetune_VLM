@@ -1,0 +1,5 @@
+align:
+  stage1:
+    contrastive_weight: 0.0
+  stage2:
+    aux_contrastive_weight: 0.0
