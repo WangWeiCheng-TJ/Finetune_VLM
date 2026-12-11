@@ -1,0 +1,39 @@
+# Settings of scripts/eval_promptable_oneshot.py (prompt-conditioned and 1-shot open-set verification of the Wave 6
+# held-out defect types). Everything that changes what a number means lives here; the model, dataset, split and
+# vision settings come from the --config / --native-config files the script is pointed at.
+run:
+  name: promptable_oneshot_wave6
+  seed: 0                      # reference draws and wrong-condition draws: random.Random("<seed>:<role>:<label>...")
+
+expected:
+  n_held_out_types: 14         # accounting: the split's held-out list must have exactly this many labels
+
+episodes:
+  n_ref_draws: 3               # independent (positive ref, normal ref) draws; metrics are averaged over draws
+  min_positives: 3             # positives left after the reference's merged group is removed from the queries
+  min_easy_negatives: 1
+  min_hard_negatives: 1
+  min_val_normals: 1
+  positive_ref_split: test     # a zero-shot held-out type has no train image, so its reference comes from test
+  normal_ref_split: train
+  query_split: test            # positives, easy negatives, hard negatives
+  calibration_split: val       # normal images only; the only data any threshold is locked on
+
+metrics:
+  fpr_budgets: [0.05, 0.10]    # recall is read at the threshold locked at these val-normal false-positive budgets
+  natural_threshold: 0.0       # score = log p(Yes) - log p(No) (LM arms) or cos(q, pos) - cos(q, normal) (DINOv2)
+  headline_scope: pooled       # pooled: one threshold per draw over all types' val normals; per_episode: per type
+
+prompts:
+  condition_question: 'This is an image of a {object}. Does it show the defect "{condition}"?'
+  negated_question: 'This is an image of a {object}. Is it free of the defect "{condition}"?'
+  ref_pos_text: 'Reference 1 (a {object} that shows the defect "{condition}"):'
+  ref_normal_text: 'Reference 2 (a normal {object} without any defect):'
+  query_text: 'Query image:'
+  yes_text: 'Yes.'
+  no_text: 'No.'
+  option_seed: 0               # Yes/No letter order per request: random.Random("<option_seed>:verify:<request id>")
+
+dinov2:
+  pooling: [cls]               # dinov2_probe.pool_features parts: cls | mean | max
+  score: diff                  # diff: cos(q, pos ref) - cos(q, normal ref); pos_cos: cos(q, pos ref) only

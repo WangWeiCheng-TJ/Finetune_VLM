@@ -1,0 +1,505 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\dnll}{swap $\Delta$NLL}
+\newcommand{\ra}{$\rightarrow$}
+
+\title{Does a General VLM Read Industrial Defects?\\[0.3em]
+\large Vision-Side Diagnosis, Front-End Alignment and Unseen-Defect Escapes on MMAD DS-MVTec\\[0.2em]
+\normalsize Technical Report, v1}
+\author{Wei-Cheng Wang}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+We ask whether a vision-language model (VLM) pretrained on general data can inspect industrial defects, using the DS-MVTec subset of MMAD (15 objects, 86 \texttt{category/defect} labels, 302 test images). Zero-shot Qwen2.5-VL-3B calls almost every image defective (normal recall 0.133) and reaches 86-way macro-F1 0.155. A ridge probe on its own post-merger visual tokens reaches 0.586; the same probe on frozen DINOv2 features reaches 0.762, so part of the defect signal is already lost on the vision side. We replace the native front-end with DINOv2 and a 64-query resampler, align it in two stages and feed it to the text decoder of the same Qwen2.5-VL-3B. On one GPU type (L4, bf16), one commit and the same 5-epoch LoRA budget, the stitched model reaches macro-F1 0.705 against 0.486 for the native model with the same LoRA, and 0.776 with 518\,px input (exact paired McNemar on classify answers, $p = 4.72{\times}10^{-14}$). In a Stage 1 ablation, dropping the class-label anchor costs 0.011 macro-F1 and dropping InfoNCE costs 0.091. The native model keeps one lead, on MMAD Defect Localization questions (0.920 vs.\ 0.854--0.858). Earlier runs with a 1.5B decoder show the other side of LM adaptation: a LoRA added before the visual tokens are aligned teaches the LM to ignore the image (swap $\Delta$NLL 0.382 \ra{} 0.008). On 14 held-out defect types, a vision-only probe misses fewer unseen defects than the VLM (9 vs.\ 13 of 256, and 74 once the LM has a LoRA), and a text-only refusal gate lets through wrong answers whose caption agrees with the wrong label. Every number comes from a single seed.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+General-purpose VLMs answer questions about everyday photographs well. Industrial inspection asks for something narrower. Is this part defective? Which of a handful of sibling defect types is it? And can the answer be trusted when a defect type appears that the system never saw in training? This report follows four questions on one public benchmark:
+
+\begin{enumerate}
+  \item \textbf{Where does the native VLM fail?} A zero-shot audit of Qwen2.5-VL-3B~\cite{qwen25vl} on detection and identification (Section~\ref{sec:zero}).
+  \item \textbf{Why does it fail?} Is the defect signal lost in the visual tokens, or does the LM fail to read it out? (Section~\ref{sec:why})
+  \item \textbf{How to fix it for seen defect types?} Replace and align the visual front-end, then adapt the LM (Sections~\ref{sec:stitch15} and~\ref{sec:w13}).
+  \item \textbf{Where does the fine-tuned system still fail?} Defect types held out of training, and the system-level safeguards they call for (Section~\ref{sec:unseen}).
+\end{enumerate}
+
+\paragraph{Main findings.} All are single-seed and should be read as drafts.
+\begin{itemize}
+  \item Accuracy hides a near-blind zero-shot detector: binary accuracy 0.748, balanced accuracy 0.557.
+  \item An LM-side LoRA on the native VLM fixes detection (balanced accuracy 0.557 \ra{} 0.832) far more than identification (defect-type accuracy 0.268 \ra{} 0.366).
+  \item Probing the visual tokens directly, the native front-end carries less linearly decodable defect information than a frozen DINOv2 (macro-F1 0.586 vs.\ 0.762).
+  \item A DINOv2 front-end with a resampler and two-stage alignment beats the native front-end when both feed the same Qwen2.5-VL-3B decoder (macro-F1 0.705 vs.\ 0.486, same LoRA, GPU and epoch budget; 0.776 at 518\,px). Even with a frozen decoder it reaches 0.611. Most of the alignment gain comes from the InfoNCE term: without the CE anchor macro-F1 is 0.694, without InfoNCE 0.614.
+  \item The native front-end still answers MMAD Defect Localization questions better (0.920 vs.\ 0.854--0.858). Our working explanation is that the resampler hands the LM 64 tokens with 1D positions, where the native model hands over 256 tokens with 2D M-RoPE positions.
+  \item An LM LoRA helps after alignment and blinds the LM before it. The swap test, which measures how much the answer depends on the image, separates the two cases.
+  \item The LM does not close the open-set gap. A vision-only probe catches more unseen defects, and LoRA raises the VLM's unseen miss rate from 5.1\% to 28.9\%.
+\end{itemize}
+
+\paragraph{Scope.} One dataset (DS-MVTec, built on MVTec AD~\cite{mvtecad}), ViT-based models only, one seed per run. The original plan also covered CNN backbones and wafer and medical images; wafer data was unavailable and the other two were not run. Design choices in the 1.5B stitch family were made on test numbers, so its best configuration carries a selection bias that a validation-based rerun has not yet removed.
+
+%=====================================================================
+\section{Setup}
+\label{sec:setup}
+%=====================================================================
+
+\subsection{Data and split}
+
+MMAD~\cite{mmad} pairs industrial images with multiple-choice questions; we use its DS-MVTec subset with 15 object categories and 86 labels of the form \texttt{category/defect}, \texttt{good} included. Images are split by \texttt{source\_image} groups with ratios 0.6/0.2/0.2 and seed 0, giving 1065 train, 302 validation and 302 test images. The test split has 219 defective and 83 normal images. Every run in this report uses this split except the held-out runs of Section~\ref{sec:unseen}, which have their own protocol.
+
+Three tasks are trained and evaluated together. \emph{Classify}: pick the label among the labels of the image's object, \texttt{good} included, so the object is given for free. \emph{MCQ}: the four MMAD question types (Anomaly Detection, Defect Classification, Defect Localization, Defect Description). \emph{Caption}: the DS-MVTec reference caption. Letter answers are read from the answer-letter log-probabilities; from Wave 12 on this readout runs in fp32 and logs ties (all Wave 13 runs report zero ties).
+
+\subsection{Metrics}
+
+We report two levels. \textbf{Detection} is defect presence. The \emph{Binary} readout counts a classify answer other than \texttt{good} as a defect call; because 72.5\% of test images are defective, balanced accuracy is the main number. \emph{MCQ AD} is the accuracy of the MMAD Yes/No question. \textbf{Identification} is the defect type. \emph{type acc} is the share of defective test images whose classify answer is the exact label (toothbrush, with a single defect type, is left out: 213 images). \emph{MCQ DC} is the 4-way MMAD Defect Classification question, which already states that a defect is present. \emph{Macro-F1} is the 86-way macro-F1 of the classify answer; a majority-class guess has accuracy 0.040.
+
+Task scores do not show whether the LM answers from the image or from language priors. Two diagnostics address this. The \textbf{swap test} replaces each image with another test image of the same object and a different label and measures
+\begin{equation}
+  \text{swap }\Delta\text{NLL} = \frac{1}{N}\sum_{i=1}^{N}\Big[\mathrm{NLL}(y_i \mid x_{\pi(i)}, q_i) - \mathrm{NLL}(y_i \mid x_i, q_i)\Big],
+\end{equation}
+where $y_i$ is the reference answer to question $q_i$ and NLL is the mean per-token negative log-likelihood under teacher forcing. Values near 0 mean the LM ignores the image. It runs on a fixed subset of 96 test images. \textbf{Cross-image cosine} is the mean cosine similarity between the pooled projector outputs of different images; raw DINOv2 features give 0.27 and values near 1 mean collapse. A sanity run with deranged image-answer pairs gives \dnll{} $-0.002$, as it should.
+
+\subsection{Models}
+
+\textbf{Native.} Qwen2.5-VL-3B-Instruct at 448\,px (256 visual tokens after the $2{\times}2$ merger). The LM-side LoRA~\cite{lora} has rank 8 and alpha 16 on \texttt{q\_proj} and \texttt{v\_proj}, learning rate $10^{-4}$, effective batch 16; vision tower and merger stay frozen.
+
+\textbf{Stitched.} A frozen DINOv2 ViT-B/14 with registers~\cite{dinov2,registers} at 224\,px (256 patches) or 518\,px (1369 patches) feeds a trainable projector whose outputs replace the LM's \texttt{<image>} embeddings. The projector is either a 2-layer MLP (one token per patch) or a resampler in the style of Flamingo~\cite{flamingo}: 64 learnable queries, one cross-attention layer and an FFN, 2D sin-cos positions, always 64 tokens out. The LM is Qwen2.5-1.5B-Instruct~\cite{qwen25} in Waves 3--9 and, in Wave 13, the text decoder extracted from the Qwen2.5-VL-3B checkpoint (36 layers, hidden size 2048), which is the same decoder the native model uses.
+
+\textbf{Two-stage alignment.} Every one-stage run collapsed (Section~\ref{sec:stitch15}), so we added a Stage 1 without the LM decoder. For 10 epochs the resampler is trained with a symmetric InfoNCE loss~\cite{infonce} between the mean-pooled visual vector and the mean embedding of the caption tokens in the frozen LM vocabulary, plus an 86-way cross-entropy through a temporary linear head:
+\begin{equation}
+  \mathcal{L}_{\text{S1}} = \mathcal{L}_{\text{NCE}} + \mathcal{L}_{\text{CE}}, \qquad
+  \mathcal{L}_{\text{S2}} = \mathcal{L}_{\text{LM}} + 0.1\,\mathcal{L}_{\text{NCE}} + 0.1\,\mathcal{L}_{\text{CE}}^{\text{frozen head}}.
+\end{equation}
+Stage 2 adds the usual answer loss and keeps both Stage 1 terms as weak anchors (resampler learning rate $5{\times}10^{-4}$, LoRA $10^{-4}$, 2 epochs unless noted). The CE head is trained on the train split only, but it uses the evaluation label set. InfoNCE and CE were introduced together, so ``two-stage'' here means alignment \emph{with} class-anchor supervision. Section~\ref{sec:w13} reports the two ablations that separate them.
+
+\subsection{Run accounting}
+
+Each run writes a \texttt{run\_manifest.json} with the resolved config, model revisions, git commit, GPU, precision, SHA-256 hashes of its artifacts and the expected and actual sample counts, which are asserted equal. The 21 runs before Wave 13 all pass \texttt{verify\_manifest}. Hardware changed between waves (NVIDIA L4, A100 and T4; bf16 or fp16), and the tables list it per run because it is a confound in several comparisons.
+
+%=====================================================================
+\section{Where the native VLM fails}
+\label{sec:zero}
+%=====================================================================
+
+Table~\ref{tab:native} gives the zero-shot audit and the LM-side LoRA of the next section. Zero-shot, the binary readout looks acceptable at 0.748 accuracy, but the model labels almost every image defective: 215 of 219 defective images are caught and only 11 of 83 normal images are recognised. Balanced accuracy is 0.557. Asked the Yes/No question directly, the same model reaches 0.702 balanced accuracy, so the question format changes detection quality. Identification is weak: type acc 0.268, macro-F1 0.155. MCQ DC reaches 0.567, but that question presupposes a defect and offers four options.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Native Qwen2.5-VL-3B, zero-shot vs.\ LM-side LoRA (2 epochs). Test split, 302 images. Detection columns use the defective class as positive: MCQ AD balanced accuracy, then Binary accuracy, normal-class recall and balanced accuracy. Zero-shot ran on L4/bf16 (commit \texttt{8f4e2e2f}), LoRA on T4/fp16 (commit \texttt{ad26c60d}).}
+\label{tab:native}
+\begin{tabular}{lccccccc}
+\toprule
+ & \multicolumn{4}{c}{Detection} & \multicolumn{3}{c}{Identification} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-8}
+Model & MCQ AD (bal.) & Bin.\ acc & Norm.\ rec. & Bin.\ bal.\ acc & type acc & MCQ DC & Macro-F1 \\
+\midrule
+Zero-shot & 0.702 & 0.748 & 0.133 & 0.557 & 0.268 & 0.567 & 0.155 \\
++ LoRA    & 0.763 & 0.838 & 0.819 & 0.832 & 0.366 & 0.814 & 0.404 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Why it fails: LM readout or visual features?}
+\label{sec:why}
+%=====================================================================
+
+\subsection{LM-side adaptation}
+
+If the visual tokens still carry the defect signal and the LM only lacks the vocabulary and answer format of this domain, a LoRA on the LM should recover performance. It does so for detection: Binary balanced accuracy rises from 0.557 to 0.832 (Table~\ref{tab:native}). Identification moves much less, with type acc going from 0.268 to 0.366. MCQ DC jumps to 0.814, most likely because its distractors are often implausible for the object (``foggy appearance'' for a bottle), so learning the answer format is enough to eliminate them. Picking the exact type among sibling types and \texttt{good} needs finer visual distinctions, and LoRA does not supply them.
+
+Validation NLL was still falling after two epochs (0.812 \ra{} 0.739), so under-training was a live explanation. Wave 13 reran the same LoRA for 5 epochs on L4/bf16 (Table~\ref{tab:w13}). Macro-F1 rises from 0.404 to 0.486 and MCQ DC from 0.814 to 0.865. Validation NLL is still decreasing at the fifth epoch (0.519 \ra{} 0.512), though by a small step. Longer training helps, and it leaves identification far below the stitched systems below. GPU and precision also changed between the two runs.
+
+\subsection{Probing the visual tokens}
+
+The direct test of the vision-side hypothesis is a probe on each front-end's features with the same closed-form ridge classifier, the same split and the same $\lambda$ grid (selected on validation macro-F1). Table~\ref{tab:probe} gives the result. The Qwen2.5-VL probe reads the post-merger tokens, i.e.\ exactly what the native LM receives. The DINOv2 probe reads the frozen encoder output.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Frozen-feature ridge probes, 86-way, test split (302 images; majority-class accuracy 0.040). Qwen2.5-VL rows read the post-merger output of \texttt{model.visual}. The Wave 13 (W13) rows share commit \texttt{3078560}.}
+\label{tab:probe}
+\begin{tabular}{llcccl}
+\toprule
+Features & Input & Pooling, dim & Macro-F1 & Accuracy & GPU / precision \\
+\midrule
+Qwen2.5-VL, post-merger & 448\,px & mean+max, 4096 & 0.586 & 0.669 & L4 / bf16 (W13) \\
+Qwen2.5-VL, post-merger & 448\,px & mean+max, 4096 & 0.599 & 0.689 & T4 / fp16 \\
+\midrule
+DINOv2-B/14 + reg. & 224\,px & cls+mean+max, 2304 & 0.762 & 0.808 & L4 / bf16 (W13) \\
+DINOv2-B/14 + reg. & 224\,px & cls+mean+max, 2304 & 0.765 & 0.811 & L4 / bf16 \\
+DINOv2-B/14 + reg. & 224\,px & cls+mean+max, 2304 & 0.748 & 0.801 & A100 / bf16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The gap between the two front-ends is 0.176 macro-F1 on the Wave 13 pair. Across GPUs and precisions the same probe moves by at most 0.017 (DINOv2) and 0.013 (Qwen2.5-VL), an order of magnitude less. Two readings follow, and both hold in part:
+\begin{itemize}
+  \item \emph{The readout loses signal.} The native tokens support 0.586 with a linear classifier, well above the zero-shot VLM (0.155) and above the native VLM after 5 epochs of LoRA (0.486).
+  \item \emph{The native front-end loses signal.} A frozen self-supervised encoder keeps clearly more linearly decodable defect information than the tokens Qwen2.5-VL hands to its LM.
+\end{itemize}
+The two probes compare front-ends as their LMs receive them rather than bare encoders. The Qwen2.5-VL probe includes the merger ($2{\times}2$ spatial merge), runs at twice the resolution and has no CLS token. A probe on the pre-merger features, and on other encoders such as SigLIP or CLIP, would locate the loss more precisely.
+
+%=====================================================================
+\section{Stitching a DINOv2 front-end to a 1.5B LM (Waves 3--5)}
+\label{sec:stitch15}
+%=====================================================================
+
+The first stitched systems used the text-only Qwen2.5-1.5B-Instruct, kept frozen unless a LoRA is listed. Each step in Table~\ref{tab:stitch15} changes one thing: projector type, then training recipe, then the LM LoRA. GPU and precision also differ between some runs.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{Stitch build-up with Qwen2.5-1.5B, DINOv2 front-end, test split. Det.\ = Binary balanced accuracy; cos = cross-image cosine of the projector output. Upper block: frozen LM; lower block: the same recipes with an LM LoRA. Native references in Table~\ref{tab:native}.}
+\label{tab:stitch15}
+\begin{tabular}{llccccccl}
+\toprule
+Projector, recipe & LM & Det. & type acc & MCQ DC & Macro-F1 & cos & \dnll & GPU / prec. \\
+\midrule
+MLP                         & frozen & 0.583 & 0.169 & 0.637 & 0.166 & 0.775 & 0.020 & L4 / bf16 \\
+resampler                   & frozen & 0.898 & 0.254 & 0.772 & 0.328 & 0.948 & 0.382 & L4 / bf16 \\
+resampler, 2-stage          & frozen & 0.847 & 0.437 & 0.777 & 0.475 & 0.554 & 0.754 & A100 / bf16 \\
+resampler, 2-stage, 518\,px & frozen & \textbf{0.947} & 0.526 & 0.833 & 0.567 & 0.688 & 1.166 & A100 / bf16 \\
+\midrule
+resampler                   & LoRA   & 0.622 & 0.122 & 0.823 & 0.146 & 0.844 & 0.008 & A100 / bf16 \\
+resampler, 2-stage          & LoRA   & 0.943 & \textbf{0.629} & \textbf{0.888} & \textbf{0.641} & 0.193 & 1.012 & A100 / bf16 \\
+resampler, 2-stage, 518\,px & LoRA   & 0.872 & 0.258 & 0.781 & 0.309 & 0.091 & 0.619 & T4 / fp16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Plain stitching collapses}
+
+A 2-layer MLP trained only through the frozen LM's answer loss stays at zero-shot level (detection 0.583, type acc 0.169), although the features it projects reach probe macro-F1 0.765. Its tokens collapse (cross-image cosine 0.775 against 0.27 for raw DINOv2) and the LM ignores them (\dnll{} 0.020). The signal is lost in the projector. Fixing the visual-to-text norm ratio with an RMSNorm and a learnable gate brings the ratio from 101.6 to 1.1 but makes collapse worse (cosine 0.964). A single linear layer and a 518\,px pixel-shuffle projector fail the same way (\dnll{} $\le 0.05$).
+
+\subsection{Resampler and two-stage alignment fix different levels}
+
+The resampler mainly lifts detection (0.583 \ra{} 0.898); its tokens are still close to collapse (cosine 0.948). Two-stage alignment mainly lifts identification (type acc 0.254 \ra{} 0.437, 0.526 at 518\,px), lowers cosine to 0.554 and doubles \dnll{}. With a frozen 1.5B LM, the 518\,px two-stage system beats the native VLM with LoRA on both levels (detection 0.947 vs.\ 0.832, type acc 0.526 vs.\ 0.366), but the LM differs between the two, which is what Wave 13 removes. A dual SigLIP + DINOv2 front-end in the spirit of~\cite{eyeswideshut} did not help (macro-F1 0.242 vs.\ 0.475 for DINOv2 alone); the drop was not investigated, so we draw no conclusion from it.
+
+\subsection{An LM LoRA helps after alignment and blinds before it}
+
+On the aligned two-stage recipe at 224\,px, adding the LoRA gives the best identification of all 1.5B runs (type acc 0.437 \ra{} 0.629) and \emph{raises} \dnll{} (0.754 \ra{} 1.012): the LM relies on the image more. On the one-stage recipe, the same LoRA lowers validation NLL (0.987 \ra{} 0.828) while \dnll{} falls to 0.008 and type acc halves. The LoRA offers the LM a cheaper way to lower its loss through answer format and language priors, and the LM stops looking at the image while its validation loss improves. Our working hypothesis is that a LoRA helps only when the visual tokens are aligned before it starts training.
+
+The 518\,px LoRA run also dropped (type acc 0.526 \ra{} 0.258), but it is the only T4/fp16 stitch run (four fp16 overflow skips) while its frozen pair ran on A100/bf16. We do not count it as evidence either way; Run~5 in Section~\ref{sec:w13} repeats it on bf16.
+
+Across Table~\ref{tab:stitch15}, the two runs whose LM ignores the image (\dnll{} $\le 0.02$) are the worst on both levels whatever the projector, while runs with \dnll{} between 0.4 and 1.2 are all far better. With seven single-seed runs in two clusters we read this as a descriptive pattern only. If it holds up, the swap test could serve as a cheap check of whether a candidate front-end is usable on a new domain, since it needs no training and only a few forward passes.
+
+%=====================================================================
+\section{Same LM, same GPU: Wave 13}
+\label{sec:w13}
+%=====================================================================
+
+Every comparison so far between stitched and native systems also changed the LM (text-only 1.5B vs.\ VL-3B) and usually the GPU. Wave 13 removes both. All runs in Table~\ref{tab:w13} use the Qwen2.5-VL-3B text decoder, an NVIDIA L4 in bf16, the fp32 letter readout, commit \texttt{3078560} and the split of Section~\ref{sec:setup}; the zero-shot reference ran earlier on the same GPU and precision (commit \texttt{8f4e2e2f}). The stitched runs use the 224\,px two-stage recipe except Run~5, which uses 518\,px; the LoRA runs, native and stitched, train for 5 epochs with the same rank, targets and LoRA learning rate. All nine Wave 13 entries (seven trained or zero-shot runs and two probes) were evaluated and none was skipped.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{Wave 13: native vs.\ stitched front-end, both feeding the Qwen2.5-VL-3B decoder (L4/bf16, seed 0, 302 test images). Stitched rows use DINOv2 + resampler with the two-stage recipe at 224\,px, Run 5 at 518\,px. Cls acc = classify accuracy among the object's labels; Anom.\ acc = Binary detection accuracy (not balanced); MCQ AD and MCQ DC are plain accuracies; $\Delta$NLL = swap $\Delta$NLL; val NLL = best validation NLL (epoch, 1-indexed). Probe rows report 86-way accuracy in the Cls acc column.}
+\label{tab:w13}
+\begin{tabular}{lcccccccc}
+\toprule
+System & Macro-F1 & Cls acc & Anom.\ acc & MCQ AD & MCQ DC & $\Delta$NLL & cos & val NLL \\
+\midrule
+Native, zero-shot                  & 0.155 & 0.245 & 0.748 & 0.758 & 0.567 & -- & -- & -- \\
+Native + LoRA (5 ep)               & 0.486 & 0.576 & 0.871 & 0.887 & 0.865 & -- & -- & 0.512 (5) \\
+DINOv2 2-stage, frozen LM          & 0.611 & 0.705 & 0.940 & 0.950 & 0.902 & 1.091 & 0.621 & 0.817 (2) \\
+DINOv2 2-stage + LoRA (5 ep)       & 0.705 & 0.758 & 0.940 & 0.950 & 0.949 & 1.362 & 0.134 & 0.476 (4) \\
+Run 5: 518\,px 2-stage + LoRA (5 ep) & \textbf{0.776} & \textbf{0.834} & \textbf{0.974} & \textbf{0.974} & \textbf{0.963} & 1.389 & 0.134 & 0.454 (4) \\
+\midrule
+Probe: Qwen2.5-VL tokens           & 0.586 & 0.669 & -- & -- & -- & -- & -- & -- \\
+Probe: DINOv2                      & 0.762 & 0.808 & -- & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\IfFileExists{../../docs/figures/wave13_same_lm_comparison.png}{%
+  \includegraphics[width=0.95\linewidth]{../../docs/figures/wave13_same_lm_comparison.png}%
+}{%
+  \fbox{\parbox{0.9\linewidth}{\centering\vspace{2.5em}Figure file not yet generated:\\ \texttt{docs/figures/wave13\_same\_lm\_comparison.png}\vspace{2.5em}}}%
+}
+\caption{Wave 13 same-LM comparison of the native and stitched front-ends on the Qwen2.5-VL-3B decoder (values in Table~\ref{tab:w13}).}
+\label{fig:w13cmp}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\caption{Wave 13 at the two levels of Section~\ref{sec:setup}, with exact paired McNemar tests against Native + LoRA (5 ep). Det.\ bal.\ = Binary balanced accuracy, with defective and normal recall; type acc excludes toothbrush (213 images). $p_{\text{cls}}$ pairs the classify answers (302 images), $p_{\text{type}}$ the type answers on defective images (213). Two-sided exact test on discordant pairs, computed in log space. Probes produce no captions.}
+\label{tab:w13two}
+\begin{tabular}{lcccccccc}
+\toprule
+ & \multicolumn{3}{c}{Detection} & \multicolumn{2}{c}{Identification} & & \multicolumn{2}{c}{McNemar vs.\ native LoRA} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(lr){8-9}
+System & Det.\ bal. & Def.\ rec. & Norm.\ rec. & type acc & Macro-F1 & ROUGE-L & $p_{\text{cls}}$ & $p_{\text{type}}$ \\
+\midrule
+Native, zero-shot              & 0.557 & 0.982 & 0.133 & 0.268 & 0.155 & 0.154 & -- & -- \\
+Native + LoRA (5 ep)           & 0.870 & 0.872 & 0.867 & 0.455 & 0.486 & 0.620 & ref. & ref. \\
+DINOv2 2-stage, frozen LM      & 0.929 & 0.954 & 0.904 & 0.624 & 0.611 & 0.651 & $4.32{\times}10^{-5}$ & $4.37{\times}10^{-5}$ \\
+DINOv2 2-stage + LoRA (5 ep)   & 0.933 & 0.950 & 0.916 & 0.695 & 0.705 & 0.752 & $6.88{\times}10^{-8}$ & $7.25{\times}10^{-8}$ \\
+Run 5: 518\,px + LoRA          & \textbf{0.978} & 0.968 & \textbf{0.988} & \textbf{0.770} & \textbf{0.776} & \textbf{0.769} & $4.72{\times}10^{-14}$ & $7.85{\times}10^{-12}$ \\
+Run 6: Stage 1 InfoNCE only    & 0.964 & 0.977 & 0.952 & 0.690 & 0.694 & 0.760 & $4.34{\times}10^{-9}$ & $1.14{\times}10^{-7}$ \\
+Run 7: Stage 1 CE only         & 0.893 & 0.918 & 0.867 & 0.615 & 0.614 & 0.683 & $2.24{\times}10^{-3}$ & $5.09{\times}10^{-4}$ \\
+\midrule
+Probe: Qwen2.5-VL tokens       & 0.882 & 0.849 & 0.916 & 0.568 & 0.586 & -- & -- & -- \\
+Probe: DINOv2                  & 0.940 & 0.941 & 0.940 & 0.751 & 0.762 & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The front-end advantage survives the LM swap.} With the decoder frozen, the stitched system reaches macro-F1 0.611, above the native VLM after 5 epochs of LoRA (0.486). Under the same LoRA budget the gap widens: 0.705 against 0.486 in macro-F1, 0.758 against 0.576 in classify accuracy, 0.949 against 0.865 on MCQ DC. Detection differs less (Binary accuracy 0.940 vs.\ 0.871). The frozen and LoRA stitched runs have identical Binary accuracy and MCQ AD, so at the aggregate level the LoRA moves identification and captions (BLEU-4 0.352 \ra{} 0.548) and leaves presence unchanged. Moving the frozen 224\,px recipe from the 1.5B LM to the VL-3B decoder raises macro-F1 from 0.475 to 0.611, but that pair also changes GPU (A100 \ra{} L4).
+
+\paragraph{Two levels and paired tests.} Table~\ref{tab:w13two} splits the same runs by level. Against the native LoRA run, every stitched run is better on classify accuracy and on type acc, with paired $p \le 2.24{\times}10^{-3}$ on both. Detection separates less cleanly. On the Binary readout, every stitched run except CE-only is significantly better (CE-only: 0.904 vs.\ 0.871, $p = 0.193$). On overall MCQ accuracy (946 questions), the frozen stitch ($p = 0.285$) and CE-only ($p = 0.683$) cannot be told apart from native LoRA, while the 224\,px LoRA run ($p = 0.013$), Run~5 ($p = 3.1{\times}10^{-4}$) and Run~6 ($p = 0.005$) are ahead. The tests pair each stitched run with native LoRA only; we did not test the stitched runs against each other.
+
+\paragraph{Run 5: 518\,px on the VL-3B decoder.} The earlier draft fixed the reading of this run in advance: if it lands above the 224\,px run, the 1.5B drop at 518\,px (Table~\ref{tab:stitch15}) was a precision artefact. Run~5 lands above it on both levels (macro-F1 0.776 vs.\ 0.705, type acc 0.770 vs.\ 0.695, detection balanced accuracy 0.978 vs.\ 0.933), and its swap diagnostics show no blinding (\dnll{} 1.389, cosine 0.134). That reading was too strong. Run~5 differs from the T4 run in precision and also in LM (VL-3B decoder instead of 1.5B) and Stage 2 length (5 epochs instead of 2), so it rules out LoRA blinding at 518\,px on this decoder and leaves fp16 as a plausible cause of the 1.5B drop without isolating it. Its validation NLL bottoms out at epoch 4 (0.852, 0.580, 0.493, 0.454, 0.459). Run~5 also reverses the resolution confound: the stitched front-end now sees 518\,px against 448\,px for native, while still handing 64 tokens to the LM.
+
+\paragraph{Where the native front-end still wins.} Split by MMAD question type, the stitched LoRA systems lead on Anomaly Detection, Defect Classification and Defect Description and trail on Defect Localization. Native LoRA answers 0.920 of the 212 localization questions; the stitched LoRA runs answer 0.854 at 224\,px and 0.858 at 518\,px (frozen stitch 0.750, constant-letter floor 0.307). Raising the input from 224 to 518\,px moves this number by 0.004, so input resolution does not explain the gap. What reaches the LM differs in two ways. The native model hands over 256 merged tokens with 2D M-RoPE positions. The resampler hands over 64 query tokens, and the extracted decoder sees them with plain 1D positions, so spatial layout survives only inside the token content, through the 2D sin-cos keys of the cross-attention. No run separates these two factors (more queries, or 2D positions on the resampler output), and no per-type McNemar test was computed. We report the 0.066 gap (about 14 of 212 questions) as an observation that points at the 64-token bottleneck.
+
+\paragraph{The positive half of the LoRA finding replicates.} On the aligned recipe, LoRA raises \dnll{} from 1.091 to 1.362 and lowers cross-image cosine from 0.621 to 0.134, the same direction as on the 1.5B LM (Table~\ref{tab:stitch15}). The one-stage blinding case was not rerun on the VL-3B decoder.
+
+\paragraph{Gap to the probe.} The stitched LoRA system ends 0.057 below its own front-end's probe (0.705 vs.\ 0.762). The native LoRA system ends 0.100 below its probe (0.486 vs.\ 0.586). In this arithmetic, 0.176 of the 0.219 gap between the two systems is already present in the probes. The decomposition is loose: the probe picks among all 86 labels, while classify picks among the labels of one object. Run~5 shows how loose. Its LM readout ends 0.020 \emph{above} the ridge probe on its own 518\,px features (0.776 vs.\ 0.756), which the easier per-object label set can account for.
+
+\paragraph{Convergence.} Figure~\ref{fig:w13conv} shows the training curves. The native LoRA run is still improving at its last epoch (validation NLL 0.794, 0.613, 0.543, 0.519, 0.512). The stitched LoRA run reaches its minimum at epoch 4 (0.811, 0.611, 0.509, 0.476, 0.481). Both runs report zero skipped optimizer steps, as do Runs~5--7.
+
+\begin{figure}[t]
+\centering
+\IfFileExists{../../docs/figures/wave13_convergence_curves.png}{%
+  \includegraphics[width=0.95\linewidth]{../../docs/figures/wave13_convergence_curves.png}%
+}{%
+  \fbox{\parbox{0.9\linewidth}{\centering\vspace{2.5em}Figure file not yet generated:\\ \texttt{docs/figures/wave13\_convergence\_curves.png}\vspace{2.5em}}}%
+}
+\caption{Training convergence of the Wave 13 L4/bf16 runs on the Qwen2.5-VL-3B decoder.}
+\label{fig:w13conv}
+\end{figure}
+
+\paragraph{Stage 1 ablation.} Table~\ref{tab:stage1} separates the two Stage 1 terms. The earlier draft fixed the reading before the numbers arrived: if InfoNCE-only stays close to the full recipe, alignment carries the gain; if CE-only matches it and InfoNCE-only drops, the label anchor carries it. The first case holds. InfoNCE-only ends 0.011 below the full recipe in macro-F1 (0.694 vs.\ 0.705) and 0.005 below in type acc, and above it on detection balanced accuracy (0.964 vs.\ 0.933) and ROUGE-L (0.760 vs.\ 0.752). CE-only drops to macro-F1 0.614 and detection 0.893. Its \dnll{} roughly halves (0.718) and its cross-image cosine rises to 0.422, so without the contrastive term the projected tokens move back toward collapse. Its validation NLL also jumps in the second epoch (0.946 \ra{} 1.269) before settling at 0.620, the worst of the stitched LoRA runs. Both ablations still beat native LoRA on classify accuracy ($p = 4.34{\times}10^{-9}$ and $p = 2.24{\times}10^{-3}$). With one seed and no paired test between the ablations and the full recipe, we do not rank the full recipe above InfoNCE-only.
+
+\paragraph{What Wave 13 does not remove.} The stitched systems get 10 extra Stage 1 epochs, and all except Run~6 get an 86-way CE anchor on the evaluation label set (train split only); the native system gets neither. Run~6 bounds the share of the anchor: removing it costs 0.011 of the 0.219 macro-F1 gap to native LoRA. The extra epochs remain. Resolution and token count differ in both directions: native sees 448\,px and hands 256 tokens to the LM, the stitched runs see 224\,px (518\,px in Run~5) and hand over 64. The two-stage recipe itself was chosen on test numbers in earlier waves. Everything is one seed.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\caption{Stage 1 ablation on the Wave 13 setup (DINOv2 224\,px + resampler, Qwen2.5-VL-3B decoder + LoRA, 5 Stage 2 epochs, L4/bf16, commit \texttt{3078560}). Stage 2 keeps only the anchors whose Stage 1 term was trained. Det.\ = Binary balanced accuracy; val NLL = best validation NLL (epoch).}
+\label{tab:stage1}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llcccccccc}
+\toprule
+Stage 1 loss & Stage 2 anchors & Macro-F1 & Cls acc & Det. & type acc & MCQ DC & \dnll & cos & val NLL \\
+\midrule
+InfoNCE + CE (full)  & $0.1\,\mathcal{L}_{\text{NCE}} + 0.1\,\mathcal{L}_{\text{CE}}$ & 0.705 & 0.758 & 0.933 & 0.695 & 0.949 & 1.362 & 0.134 & 0.476 (4) \\
+Run 6: InfoNCE only  & $0.1\,\mathcal{L}_{\text{NCE}}$ & 0.694 & 0.768 & 0.964 & 0.690 & 0.949 & 1.401 & 0.161 & 0.424 (5) \\
+Run 7: CE only       & $0.1\,\mathcal{L}_{\text{CE}}$  & 0.614 & 0.685 & 0.893 & 0.615 & 0.940 & 0.718 & 0.422 & 0.620 (5) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Unseen defects and system-level safeguards (Waves 6--9)}
+\label{sec:unseen}
+%=====================================================================
+
+\subsection{Protocol}
+
+A production line will eventually show a defect type that training never covered. We held out one defect type per category for every category with at least three defect types, drawn with a fixed seed-0 rule before any run: 14 types, all structural (for example \texttt{bottle/broken\_small}, \texttt{hazelnut/crack}, \texttt{zipper/broken\_teeth}). Their images go to test only; the remaining images keep the group split. The test set then has 83 normal, 174 seen-defect and 256 unseen-defect images. A logical variant holds out six logical anomalies in the sense of MVTec LOCO~\cite{mvtecloco} instead (\texttt{cable\_swap}, \texttt{missing\_cable}, \texttt{missing\_wire}, two \texttt{faulty\_imprint} types and \texttt{misplaced}; 85 unseen images). A 3-shot variant gives each of the 14 types three training groups.
+
+Five detectors score each image. \textbf{A}: the VLM, $1 - p(\texttt{good})$. \textbf{B}: the margin of the DINOv2 ridge probe (no LM). \textbf{C}: the largest distance from any patch to its nearest normal training patch, as in PatchCore~\cite{patchcore} (no training). \textbf{D} = A OR C and \textbf{E} = A OR B. Each threshold is fixed on validation normal images at a 10\% false-positive budget and then applied to test unchanged. The protocol document, including five decision rules for reading the results, was committed before the runs. The runs use the 518\,px two-stage recipe with the 1.5B LM on T4/fp16.
+
+\subsection{Catching unseen defects}
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{Unseen-defect misses (count/total) at thresholds fixed on validation normals (10\% budget). A = VLM, B = DINOv2 probe, C = patch kNN, D = A OR C, E = A OR B. FPR = test false-positive rate on 83 normal images. AUROC is threshold-free, test normals vs.\ unseen defects.}
+\label{tab:unseen}
+\begin{tabular}{lcccccccc}
+\toprule
+Run & A & B & C & D & E & FPR D / E & AUROC A & AUROC B \\
+\midrule
+Frozen LM         & 13/256 & \textbf{9/256} & 28/256 & 1/256 & 2/256 & 0.18 / 0.13 & 0.962 & \textbf{0.988} \\
++ LoRA            & 74/256 & \textbf{9/256} & 28/256 & 8/256 & 5/256 & 0.23 / 0.18 & 0.875 & \textbf{0.988} \\
+Logical + LoRA    & 23/85  & \textbf{6/85}  & 18/85  & 13/85 & 3/85  & 0.22 / 0.19 & 0.839 & \textbf{0.966} \\
+\midrule
+3-shot + LoRA (ref.) & 2/214 & 1/214 & 25/214 & 0/214 & 0/214 & 0.25 / 0.23 & 0.991 & 0.994 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:unseen} answers the first question. With a frozen LM the VLM misses 13 of 256 unseen defects: fewer than kNN (28; exact McNemar~\cite{mcnemar} $p = 0.024$) and more than the probe (9). Adding the LM LoRA, the only change between the first two rows, raises unseen misses to 74 and seen misses from 7 to 49 of 174; the VLM's unseen AUROC drops from 0.962 to 0.875. The LoRA that helps on seen types makes the VLM confidently call new defects \texttt{good}.
+
+The pre-registered rule for cascade D fails on all four runs. D cuts unseen misses to between 0 and 13, but its test FPR exceeds that of the best single detector by 8.4 to 13.3 points, beyond the 5-point limit the protocol set; at this budget D is not a ready architecture and would need a re-split of the false-positive budget or a larger review queue. E was added later as a comparison against D and has no rule of its own. On the logical split, E misses 3 against 13 for D (E alone catches 10 images, D alone none; $p = 0.002$): patch-level kNN has a blind spot for missing or misplaced parts, and the second half of a cascade should be the probe, which pools global features. On the other three runs D and E cannot be told apart.
+
+Two further results come from the same runs. Temperature scaling~\cite{calibration} fitted on validation only lowers the test expected calibration error on three of four runs and moves unseen AUROC by less than 0.005 on all four: it changes the reported confidence and leaves detection where it was. With 3 labelled images per new type, the probe reaches macro-F1 0.553 on the new types against 0.444 for the VLM (McNemar $p = 0.207$), so onboarding a new type does not favour the VLM either.
+
+\subsection{Describing unseen defects}
+
+\begin{table}[t]
+\centering
+\small
+\caption{Captions on caught unseen defects: VLM vs.\ copying the nearest training caption (kNN on probe features). Morphology = overlap of defect-shape words with the reference caption. A uniform guess over the $3{\times}3$ location grid scores 0.11; always answering ``center'' scores the last column.}
+\label{tab:describe}
+\begin{tabular}{lcccc}
+\toprule
+ & Morph.\ recall & Morph.\ precision & Location hit & ``center'' \\
+Run & VLM / kNN & VLM / kNN & VLM / kNN & constant \\
+\midrule
+Frozen LM      & 0.21 / \textbf{0.41} & 0.43 / \textbf{0.64} & 0.07 / 0.10 & 0.71 \\
++ LoRA         & 0.43 / 0.41 & 0.51 / \textbf{0.64} & 0.12 / 0.10 & 0.72 \\
+Logical + LoRA & 0.53 / 0.44 & 0.56 / 0.63 & 0.08 / 0.03 & 0.94 \\
+3-shot + LoRA (ref.) & 0.68 / 0.72 & 0.67 / \textbf{0.81} & 0.14 / 0.14 & 0.71 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On new defect types the VLM's defect words are at best on par with copying the nearest training caption, and less precise (Table~\ref{tab:describe}). Location words are near chance for both, and a constant ``center'' beats every method, so this location metric cannot rank systems. The current numbers do not support the claim that the LM explains defects it has not seen.
+
+We replaced the location metric after these runs and recomputed it from the saved predictions. The reference mask cell and the caption's location claim each become a set of directions (top, bottom, left, right, center; a corner cell holds two directions, \texttt{center} only the middle cell), and we score macro-F1 over the four edge directions. A constant ``center'' answer scores exactly 0.000 on this non-center macro-F1. On the unseen images caught by cascade D, the VLM caption scores 0.201 (frozen LM), 0.256 (+ LoRA) and 0.115 (logical), against 0.291, 0.280 and 0.112 for the kNN caption. A blind floor remains: the best constant set of directions, chosen on the same images, scores 0.297, 0.295 and 0.155, above the VLM on all three zero-shot runs. Only the 3-shot run clears it (VLM 0.308, kNN 0.323, floor 0.298). The new metric removes the ``center'' shortcut and leaves the conclusion above unchanged.
+
+\subsection{A refusal gate for root-cause answers}
+
+The VLM is never asked for a root cause directly. Its caption words, restricted to a fixed vocabulary, are matched against labelled historical cases (here a leave-one-out proxy built from the evaluation captions); with no supporting case it refuses and routes the image to manual review. The first version used text only. On the best 1.5B run, 70 defective images received the wrong defect type, and only one was refused: the caption follows the wrong label, so retrieval finds matching cases of the wrong type, and for 61 of the 69 answered images the top-1 case had exactly that wrong type. The visual-grounded version adds one check that does not read the VLM's text: if the DINOv2 probe's label differs from the VLM's label, the gate refuses.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Case-RAG gate on images the VLM calls defective. Correct-type match: share answered with a matching case when the VLM's type is right. Wrong-type refusal: share refused when it is wrong. False-positive refusal: share refused among normal images called defective.}
+\label{tab:rag}
+\begin{tabular}{llccc}
+\toprule
+Run & Mode & Correct-type match & Wrong-type refusal & FP refusal \\
+\midrule
+2-stage + LoRA, 224\,px & text only       & 95.0\% & 1.4\%  & 0.0\% \\
+                        & visual-grounded & 79.3\% & \textbf{77.1\%} & 83.3\% \\
+2-stage + LoRA, 518\,px & text only       & 95.1\% & 8.8\%  & 82.4\% \\
+                        & visual-grounded & 72.1\% & \textbf{95.2\%} & 100.0\% \\
+Unseen + LoRA           & text only       & 91.4\% & 9.4\%  & 83.3\% \\
+                        & visual-grounded & 81.0\% & \textbf{81.2\%} & 100.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across the seven runs that have probe predictions, the refusal F1 of the text-only gate never exceeds 0.470; with the visual check it lies between 0.720 and 0.929 (Table~\ref{tab:rag} shows three). The cost is 8.6 to 23.0 percentage points of correct answers sent to review. On the three zero-shot held-out runs, the text-only gate retrieved a seen-type case as root cause for 76.2\% to 91.4\% of the unseen defects that reached it. When the probe and the VLM make the same mistake, the gate passes it; on the best 224\,px run this happened for 16 of the 70 wrong-type images.
+
+%=====================================================================
+\section{Discussion and limitations}
+\label{sec:discussion}
+%=====================================================================
+
+\paragraph{A division of labour.} Read together, the results point to a split in which each component does what the evidence supports. A vision-only detector, or the VLM combined with one, decides defect presence, especially for types the system has not seen. The LM describes the defect in a controlled vocabulary for seen types, where a properly aligned front-end gives it the best identification in this study. A visual-grounded refusal gate stands between the LM's answer and any root-cause claim that reaches an operator.
+
+\paragraph{Diagnostics over loss curves.} Validation NLL went down in the run where the LM stopped using the image. The swap test caught it with a few forward passes and no labels beyond those already used for evaluation. A label-free variant (random partner image, scoring the model's own answer) and more runs and seeds are needed before it can serve as a health check for picking a front-end on a new line.
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item \textbf{One seed.} Every run is seed 0. The held-out protocol plans three seeds, and its fifth decision rule, which compares between-seed variation against detector gaps, is still pending.
+  \item \textbf{One dataset, small test sets.} DS-MVTec has 302 test images; per-object sets hold tens of images, and one normal image moves a test FPR by 1.2 points. DS-MVTec captions are templated, which inflates retrieval hit rates in the Case-RAG proxy.
+  \item \textbf{Test-based design.} The stitch recipe was developed on test numbers; a validation-only selection pass has not been run.
+  \item \textbf{Remaining confounds.} The extra Stage 1 epochs (Run~6 removes the CE anchor and keeps them); input resolution and token count, which now differ in both directions (Run~5 sees 518\,px against 448\,px for native); hardware for the 1.5B pairs.
+  \item \textbf{Localization.} The native lead on Defect Localization has no ablation behind it yet; whether the 64-query bottleneck or the missing 2D positions causes it is untested.
+  \item \textbf{Frozen native encoder.} No run fine-tunes the Qwen2.5-VL vision encoder, and no run trains either system end to end. Whether the DINOv2 front-end still wins once the native encoder can adapt is open.
+  \item \textbf{Location metric.} The non-center macro-F1 removes the ``center'' shortcut of the $3{\times}3$ hit rate, but a best constant answer still beats the VLM on every zero-shot held-out run.
+\end{itemize}
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+
+On MMAD DS-MVTec, zero-shot Qwen2.5-VL-3B detects defects close to chance and barely identifies them. An LM LoRA repairs detection and does little for identification. Probing the visual tokens shows that the native front-end keeps less defect information than a frozen DINOv2, and when both front-ends feed the same Qwen2.5-VL-3B decoder on the same hardware and budget, the aligned DINOv2 front-end wins by 0.22 macro-F1 at 224\,px and 0.29 at 518\,px. Most of that gain comes from the InfoNCE alignment term; removing the class-label anchor moves macro-F1 by 0.011. The native front-end keeps a lead on localization questions. The LM LoRA is safe only after the visual tokens are aligned. On defect types never seen in training, the LM is the weak link: a vision-only probe catches more of them, and a refusal gate needs a visual check to stop self-consistent wrong answers. The next version will add multi-seed results.
+
+\paragraph{Code and data.} Configs, run manifests (with commit hashes and artifact SHA-256) and analysis scripts are in the project repository, commit \texttt{3078560}: \textbf{[TBD: repository URL]}. MMAD and MVTec AD are used under their original licences.
+
+%=====================================================================
+\begin{thebibliography}{99}
+\small
+
+\bibitem{flamingo}
+J.-B. Alayrac, J. Donahue, P. Luc, A. Miech, I. Barr, Y. Hasson, K. Lenc, A. Mensch, K. Millican, M. Reynolds et al.
+\newblock Flamingo: a visual language model for few-shot learning.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem{qwen25vl}
+S. Bai, K. Chen, X. Liu, J. Wang, W. Ge, S. Song, K. Dang, P. Wang, S. Wang, J. Tang et al.
+\newblock Qwen2.5-VL technical report.
+\newblock \emph{arXiv:2502.13923}, 2025.
+
+\bibitem{mvtecad}
+P. Bergmann, M. Fauser, D. Sattlegger and C. Steger.
+\newblock MVTec AD -- a comprehensive real-world dataset for unsupervised anomaly detection.
+\newblock In \emph{CVPR}, 2019.
+
+\bibitem{mvtecloco}
+P. Bergmann, K. Batzner, M. Fauser, D. Sattlegger and C. Steger.
+\newblock Beyond dents and scratches: logical constraints in unsupervised anomaly detection and localization.
+\newblock \emph{International Journal of Computer Vision}, 130:947--969, 2022.
+
+\bibitem{registers}
+T. Darcet, M. Oquab, J. Mairal and P. Bojanowski.
+\newblock Vision transformers need registers.
+\newblock In \emph{ICLR}, 2024.
+
+\bibitem{calibration}
+C. Guo, G. Pleiss, Y. Sun and K. Q. Weinberger.
+\newblock On calibration of modern neural networks.
+\newblock In \emph{ICML}, 2017.
+
+\bibitem{lora}
+E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang and W. Chen.
+\newblock LoRA: low-rank adaptation of large language models.
+\newblock In \emph{ICLR}, 2022.
+
+\bibitem{mmad}
+X. Jiang, J. Li, H. Deng, Y. Liu, B.-B. Gao, Y. Zhou, J. Li, C. Wang and F. Zheng.
+\newblock MMAD: a comprehensive benchmark for multimodal large language models in industrial anomaly detection.
+\newblock In \emph{ICLR}, 2025.
+
+\bibitem{mcnemar}
+Q. McNemar.
+\newblock Note on the sampling error of the difference between correlated proportions or percentages.
+\newblock \emph{Psychometrika}, 12(2):153--157, 1947.
+
+\bibitem{dinov2}
+M. Oquab, T. Darcet, T. Moutakanni, H. Vo, M. Szafraniec, V. Khalidov, P. Fernandez, D. Haziza, F. Massa, A. El-Nouby et al.
+\newblock DINOv2: learning robust visual features without supervision.
+\newblock \emph{Transactions on Machine Learning Research}, 2024.
+
+\bibitem{qwen25}
+Qwen Team.
+\newblock Qwen2.5 technical report.
+\newblock \emph{arXiv:2412.15115}, 2024.
+
+\bibitem{patchcore}
+K. Roth, L. Pemula, J. Zepeda, B. Sch\"olkopf, T. Brox and P. Gehler.
+\newblock Towards total recall in industrial anomaly detection.
+\newblock In \emph{CVPR}, 2022.
+
+\bibitem{eyeswideshut}
+S. Tong, Z. Liu, Y. Zhai, Y. Ma, Y. LeCun and S. Xie.
+\newblock Eyes wide shut? Exploring the visual shortcomings of multimodal LLMs.
+\newblock In \emph{CVPR}, 2024.
+
+\bibitem{infonce}
+A. van den Oord, Y. Li and O. Vinyals.
+\newblock Representation learning with contrastive predictive coding.
+\newblock \emph{arXiv:1807.03748}, 2018.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this code or its results, please cite it as below."
+type: software
+title: "Finetune_VLM: stitching a frozen DINOv2 into Qwen2.5-VL-3B for industrial defect description"
+abstract: >-
+  Controlled same-language-model comparison on MMAD DS-MVTec (86-way defect classification, captioning, MCQ):
+  a DINOv2 + 64-query Resampler front end with two-stage alignment versus the native Qwen2.5-VL-3B vision path,
+  with vision-probe ceilings, unseen-defect escape tests and a Visual-Grounded Case-RAG refusal gate.
+authors:
+  - family-names: Wang
+    given-names: Wei-Cheng
+repository-code: "https://github.com/WangWeiCheng-TJ/Finetune_VLM"
+license: MIT
+version: "0.13.0"  # TODO: match the Git tag / GitHub release that Zenodo archives
+date-released: "2026-12-10"  # TODO: set to the release date of the archived tag
+keywords:
+  - vision-language model
+  - industrial anomaly detection
+  - defect classification
+  - Qwen2.5-VL
+  - DINOv2
+  - LoRA
+  - MMAD
+  - MVTec AD
+# TODO: after the first GitHub release, Zenodo mints a DOI. Replace the placeholder below with the real
+# concept DOI (or the version DOI), uncomment the two lines, and delete this note. Do not publish a fake DOI.
+# doi: 10.5281/zenodo.XXXXXXX
+# identifiers:
+#   - type: doi
+#     value: 10.5281/zenodo.XXXXXXX
+#     description: "Zenodo archive of the tagged release"

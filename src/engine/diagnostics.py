@@ -11,6 +11,9 @@
    image, an image with a different label, a random image) or zeroed visual tokens, and the
    prediction flip rate on letter tasks. A near-zero delta means the LLM answers from the prompt.
 
+   ``label_free_swap_report`` is the label-free variant (random partner, the model's own greedy / argmax answer
+   instead of the reference), used by ``scripts/native_swap_diagnostic.py`` (Open Item O11).
+
 Summary numbers go into ``run_manifest.json``; the per-image / per-sample arrays behind them are
 returned separately so the pipeline can store them (``diagnostics_arrays.npz``) for plotting.
 """
@@ -176,6 +179,67 @@ def image_swap_reports(scorer, samples: list[dict], modes: list[str], seed: int,
 def image_swap_report(scorer, samples: list[dict], mode: str, seed: int, pool: list[dict]) -> dict:
     """Single-mode convenience wrapper around ``image_swap_reports``."""
     return image_swap_reports(scorer, samples, [mode], seed, pool)[0][mode]
+
+
+LABEL_FREE_MODE = "random_label_free"
+
+
+def own_answers(scorer, samples: list[dict]) -> dict[str, str]:
+    """sample_id -> the model's own answer on the true image: the argmax option letter for a letter sample
+    (``options`` is not None, ``pick_letter`` as in evaluation), the greedy generation otherwise.
+
+    Reads neither ``answer`` nor ``label``. An empty generation raises: it has no tokens to score."""
+    letter = [s for s in samples if s["options"] is not None]
+    free = [s for s in samples if s["options"] is None]
+    out = {sid: pick_letter(sc) for sid, sc in scorer.letter_scores(letter).items()} if letter else {}
+    if free:
+        out.update(scorer.generate(free))
+    empty = sorted(s["sample_id"] for s in samples if not out[s["sample_id"]].strip())
+    if empty:
+        raise ValueError(f"empty own answer for {empty[:3]} ({len(empty)} in total): nothing to score")
+    return out
+
+
+def label_free_swap_report(scorer, samples: list[dict], seed: int, pool: list[dict]) -> tuple[dict, np.ndarray]:
+    """Label-free swap test: the model's own answer scored on the true image vs. a random partner image.
+
+    No ground truth is read (no ``answer``, no ``label``): per sample the answer is the model's own
+    (``own_answers``), ΔNLL = NLL(own answer | partner) - NLL(own answer | true image) and, for letter samples,
+    a flip means the argmax letter on the partner image differs from the own letter. Partners are those of the
+    ``random`` mode of ``swap_partner_map`` (same seed, same ``pool``), so a labelled run and a label-free run
+    see the same partner images. ``scorer`` needs ``letter_scores`` / ``generate`` / ``answer_nll``.
+
+    Returns the summary (overall and ``by_task`` with ``letter`` / ``free_text`` groups) and the per-sample ΔNLL
+    array in ``samples`` order.
+    """
+    own = own_answers(scorer, samples)
+    partner = swap_partner_map(samples, "random", seed, pool)
+    own_samples = [{**s, "answer": own[s["sample_id"]]} for s in samples]
+    swapped = [{**s, "image_relpath": partner[s["sample_id"]]} for s in own_samples]
+    base, alt = scorer.answer_nll(own_samples), scorer.answer_nll(swapped)
+    deltas = [alt[s["sample_id"]] - base[s["sample_id"]] for s in samples]
+    letter = [s for s in swapped if s["options"] is not None]
+    flipped: dict[str, bool] = {}
+    if letter:
+        after = scorer.letter_scores(letter)
+        flipped = {s["sample_id"]: pick_letter(after[s["sample_id"]]) != own[s["sample_id"]] for s in letter}
+    groups: dict[str, list[int]] = {"letter": [], "free_text": []}
+    for i, s in enumerate(samples):
+        groups["letter" if s["options"] is not None else "free_text"].append(i)
+    by_task = {}
+    for name, idx in groups.items():
+        if idx:
+            by_task[name] = {"n_samples": len(idx), "delta_nll_mean": sum(deltas[i] for i in idx) / len(idx),
+                             "fraction_delta_positive": sum(deltas[i] > 0 for i in idx) / len(idx)}
+    if letter:
+        by_task["letter"]["flip_rate"] = sum(flipped.values()) / len(letter)
+    report = {"mode": LABEL_FREE_MODE, "uses_ground_truth": False, "n_samples": len(samples),
+              "delta_nll_mean": sum(deltas) / len(deltas), "delta_nll_median": median(deltas),
+              "fraction_delta_positive": sum(d > 0 for d in deltas) / len(deltas),
+              "n_letter_samples": len(letter), "by_task": by_task}
+    if letter:
+        report["flip_rate"] = by_task["letter"]["flip_rate"]
+    return report, np.asarray(deltas, dtype=np.float64)
 
 
 def diagnose_sample_subset(samples: list[dict], n_images: int, seed: int) -> list[dict]:
