@@ -6,6 +6,8 @@
 
 2026-12-10 research note改成四段式結構。各筆記錄裡的舊名稱對應如下:RQ2.1 Theory 1 → Section 2 T1;Theory 2 / Path 2b Step 1 → Section 2 T2;Path 2b Step 2 → Section 3.1–3.2;Theory 3a → Section 3.3;RQ3.1 → Section 4。舊連結的錨點都有保留，仍可跳轉。
 
+2026-12-11 research note換成Wave 13的主結果(同一顆VL-3B語言端、LoRA 5 epoch、L4 / bf16):1.5B語言端的stitch run移到Appendix D(A5的Table 4、5現在是Table D1、D2);只有1.5B證據的結論標🔁待重驗。
+
 ---
 
 ## <a id="a1"></a>A1. Defect Presence precision / recall(native zero vs. LoRA)
@@ -382,3 +384,109 @@ D:\Program\python.exe scripts/defect_presence_prf.py --mmad-json <mmad.json路�
 ### 偏離規格
 
 無(只讀既有結果)。
+
+---
+
+## <a id="a6"></a>A6. native LoRA 5 epoch的兩層指標(偵測、辨識、逐object)
+
+**狀態**:🟧 待驗證;沿用A1、A2的script,沒有改code;輸出未commit(`results/`被ignore)。
+
+### 摘要
+
+把A1(`defect_presence_prf.py`)與A2(`per_object_breakdown.py`)套到Wave 13的`baseline_native_vlm_lora__bf16__epochs5`,取代research note裡原本2 epoch的native LoRA數字(Table 1、2、A1)。不重跑模型。
+
+### 動機
+
+- research note的LoRA一律改用5 epoch版本;Wave 13的`wave13_report.md`只有pooled的偵測balanced accuracy與type acc,沒有MCQ / Binary的P/R、confusion counts與逐object表。
+
+### 變更內容
+
+| 檔案 | 類型 | 說明 |
+|---|---|---|
+| `results/defect_presence_prf/native_zero_vs_lora_e5.json` | 新增(輸出) | native zero與LoRA 5ep的MCQ / Binary P/R、balanced accuracy、confusion |
+| `results/per_object_breakdown/native_zero_vs_lora_e5.json` | 新增(輸出) | 同上兩個run的逐object表與class average |
+| [docs/research_logic_note.md](research_logic_note.md#t1) | 修改 | Table 1、2、A1改成LoRA 5ep |
+
+### 時間軸與commit
+
+| 時間(UTC+8) | 事件 | commit |
+|---|---|---|
+| 2026-12-10 19:35–22:33 | 跑`baseline_native_vlm_lora__bf16__epochs5`(L4,bf16,5 epoch) | `3078560d8929b5795f6fa46e4af98af5c94eccf5` |
+| 2026-12-11 | 套用A1 / A2 script,跑出A6結果 | 跑的時候HEAD為`9839e0b` |
+
+### 重跑
+
+```powershell
+D:\Program\python.exe scripts/defect_presence_prf.py --mmad-json <mmad.json路徑> --out results/defect_presence_prf/native_zero_vs_lora_e5.json results/20261201-071440-full/baseline_native_vlm_zero__bf16 results/w13l4-native-lora-e5/baseline_native_vlm_lora__bf16__epochs5
+```
+
+`per_object_breakdown.py`用同樣的run清單，輸出改成`results/per_object_breakdown/native_zero_vs_lora_e5.json`。
+
+### Reviewer檢查清單
+
+- [ ] LoRA 5ep的Binary accuracy 0.871、balanced accuracy 0.870、type acc 0.455,與`results/wave13_summary/wave13_report.md`一致(Det BalAcc 0.870、type_acc 0.455)。
+- [ ] Table 1、2、A1的數字與輸出JSON一致。
+
+### 偏離規格
+
+無(只讀既有結果)。
+
+
+---
+
+## <a id="a7"></a>A7. 兩種視覺前端的記憶體與計算成本(解析式)
+
+**狀態**:🟧 待驗證;新script未寫測試;尚未commit。
+
+### 摘要
+
+在同一顆Qwen2.5-VL-3B語言端下，比較native視覺前端(ViT + merger)與DINOv2 + resampler的參數量、權重大小(bf16 / INT8 / INT4)、KV cache與每張圖的prefill GFLOPs。純解析式，不載權重、不用GPU。
+
+### 動機
+
+- 3.1發現DINOv2前端(約94M)比native前端(約0.67B)小很多卻辨識更好;要把「小」拆成記憶體與計算兩種成本，並用數字確認。
+- 之後要上Google AI Edge / Qualcomm AI Hub量實機latency與記憶體(research note O16),這份是對照用的理論值。
+
+### 變更內容
+
+| 檔案 | 類型 | 說明 |
+|---|---|---|
+| [scripts/frontend_cost.py](../scripts/frontend_cost.py) | 新增 | 沿用`scripts/benchmark_latency.py`的closed form(其測試已對過HF module參數量);stitch的projector參數與視覺token數取自Wave 13 manifest |
+| `results/frontend_cost/frontend_cost.json`、`.md` | 新增(輸出) | 4個variant的完整數字，含git commit |
+| [docs/research_logic_note.md](research_logic_note.md#s3-5) | 修改 | 新增3.5、Table 8、F9、O16、O17;Section 4的表格改號為9–11 |
+
+### 時間軸與commit
+
+| 時間(UTC+8) | 事件 | commit |
+|---|---|---|
+| 2026-12-10 | Wave 13 stitch / native run(提供projector參數、視覺token數、native pixel設定) | `3078560d8929b5795f6fa46e4af98af5c94eccf5` |
+| 2026-12-11 | 新增`scripts/frontend_cost.py`並跑出A7結果 | 尚未commit(HEAD為`9839e0b`) |
+
+### 重跑
+
+```powershell
+D:\Program\python.exe scripts/frontend_cost.py --out-dir results/frontend_cost
+```
+
+### Reviewer檢查清單
+
+- [ ] native前端668.7M + LM 3085.9M = 3754.6M,等於`benchmark_latency.py`註解裡的HF總參數量3,754,622,976。
+- [ ] DINOv2 86.6M + resampler 7,141,120 = 93.7M。
+- [ ] 解析度與token數:native 448×448 → 1024 patch → 256 token;stitch 64 token。
+
+### 當時結果
+
+| 前端 | 前端參數 | 整體權重bf16 (MiB) | KV cache (MiB) | 前端GFLOPs | 總prefill GFLOPs |
+|---|---|---|---|---|---|
+| native, 448 | 668.7M | 7161 | 13.5 | 1342.9 | 3517.2 |
+| DINOv2 + resampler, 224 | 93.7M | 6065 | 6.75 | 47.1 | 1123.4 |
+| DINOv2 + resampler, 518 | 93.7M | 6065 | 6.75 | 304.2 | 1380.5 |
+
+### 限制
+
+- 解析式，不是實機量測;不含decode、不含projector的GFLOPs(低於LM prefill的1%)、不含activation記憶體。
+- 假設LoRA在推論時已合併。
+
+### 偏離規格
+
+無(只讀config與manifest)。
