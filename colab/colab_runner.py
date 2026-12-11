@@ -51,6 +51,7 @@ WAVE14_CONFIGS = (
     "configs/stitch_dinov2_mlp_vl3b.yaml",
     "configs/stitch_dinov2_resampler_vl3b.yaml",
     "configs/stitch_dinov2_resampler_lora_vl3b.yaml",
+    "configs/stitch_dinov2_pixelshuffle_2stage_lora_vl3b.yaml",
     "configs/unseen_dinov2_resampler_hires518_2stage_vl3b.yaml",
     "configs/unseen_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
     "configs/unseen_logical_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
