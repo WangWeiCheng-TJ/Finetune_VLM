@@ -2,7 +2,7 @@
 
 查證日期2026-12-01。數字都附來源；網頁沒寫或抓不到的項目標「未查證」，不從記憶補。
 
-## 1. SPIE 2025(NVIDIA×TSMC)與NV-DINOv2：兩條線的分工與斷層
+## 1. SPIE 2025(NVIDIA)與NV-DINOv2：兩條線的分工與斷層
 
 **論文**：〈GenAI applications of vision-language models for semiconductor defect classification〉，Proc. SPIE 13426(Metrology, Inspection, and Process Control XXXIX)，134260G，2025年4月26日出版，2月24日在SPIE Advanced Lithography + Patterning發表(13426-213)。作者群同時有NVIDIA與TSMC的人，報告人Ting-Hung(Tim) Lin屬NVIDIA。SPIE頁面的正文抓不到，只能確認主題是微調VLM去理解半導體影像、用較少的訓練樣本做缺陷分類；完整作者名單與摘要原文未查證。
 

@@ -3,7 +3,7 @@
 - **狀態**：`ready-for-poc`。程式、CPU測試(toy backend)與Colab腳本完成；真實權重還沒跑，本頁沒有任何實驗數字。
 - **核心研究問題(RQ)**：凍結DINOv2 patch特徵裡的瑕疵訊號，經過一顆只訓練約3.5M參數的2層MLP，能不能讓凍結的Qwen2.5-1.5B回答缺陷類型、位置與外觀？不能的話，訊號掉在視覺端、Projector，還是LLM根本沒看圖？
 - **一手文獻Gap**：
-  - NVIDIA×TSMC(Proc. SPIE 13426，2025)與NVIDIA部落格(2025-12)：NV-DINOv2線少標註就有高準確率，但只輸出類別ID；Cosmos Reason線有文字，用的是VLM原生視覺端，兩者沒在同一批影像上比較。
+  - NVIDIA(Proc. SPIE 13426，2025)與NVIDIA部落格(2025-12)：NV-DINOv2線少標註就有高準確率，但只輸出類別ID；Cosmos Reason線有文字，用的是VLM原生視覺端，兩者沒在同一批影像上比較。
   - Eyes Wide Shut(CVPR 2024)：DINOv2特徵直接相加進CLIP會傷instruction following，要空間交錯才兩全。
   - Cambrian-1(NeurIPS 2024)：平均而言語言監督編碼器較強，DINOv2只在vision-centric任務有競爭力，且那是LLM一起微調、大量資料的設定。
   - MMAD(ICLR 2025)：最好的GPT-4o平均74.9%，物件題好、缺陷題差。
