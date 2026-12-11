@@ -47,7 +47,12 @@ def now_iso() -> str:
 
 
 def git_info(repo_root: str | Path) -> dict:
-    """Commit hash and dirty flag of ``repo_root``; raises if it is not a git work tree."""
+    """Commit hash and dirty flag of ``repo_root``; reads ``bundle_manifest.json`` in unpacked Colab bundles."""
+    root_path = Path(repo_root)
+    bundle = root_path / "bundle_manifest.json"
+    if not (root_path / ".git").exists() and bundle.is_file():
+        bm = json.loads(bundle.read_text(encoding="utf-8"))
+        return {"commit": bm["git_commit"], "dirty": bool(bm["git_dirty"]), "source": "bundle_manifest"}
     root = str(repo_root)
     commit = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True)
     if commit.returncode != 0:
