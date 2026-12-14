@@ -413,14 +413,19 @@ Across the 11 VL-3B 5-epoch stitch runs, `swap ΔNLL` correlates strongly with b
 
 In real production lines, new defect modes appear after deployment without labelled examples. To stress-test open-set generalisation, we hold out **14 structural defect types** (seed-0 draw; protocol in `docs/wave6_unseen_protocol.md`) from training and validation, evaluating on 83 normal, 174 seen-defect and 256 unseen-defect test images. A second split holds out all **6 logical anomaly types** (85 unseen test images, such as misplaced components or swapped cables).
 
-All results below use the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`).
-
-**Anomaly detectors compared**<sup>[[15]](#fn-15)</sup> (thresholds calibrated at 10% FPR on validation normal images): **A** VLM (`1 − p(good)` from classify log-probs); **B** DINOv2 ridge-probe margin (no LM); **C** patch-level kNN distance to normal training images (no defect labels, no LM); **D** cascade `A OR C`; **E** cascade `A OR B`.
+The VLM learns its notion of "defective" only from seen defect classes, so it may call an unseen defect `good`. To see whether that happens, and whether a signal outside the LM catches what the VLM misses, we compared five anomaly detectors: the VLM itself (**A**), a DINOv2 linear probe that bypasses the LM (**B**), a patch-level nearest-neighbour detector that needs no defect labels at all (**C**), and two cascades that flag an image when either of their parts does (**D** = A or C, **E** = A or B)<sup>[[15]](#fn-15)</sup>. All results are reported using the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`).
 
 <a id="fn-15"></a>
 <details>
   <summary>[15]</summary>
-  Per-image anomaly scores: **A** = $1 - p(\text{good})$ from VLM classify log-probs; **B** = DINOv2 ridge-probe anomaly margin; **C** = maximum patch distance to normal training patches (kNN); **D** = `A OR C`; **E** = `A OR B` (`src/engine/unseen_eval.py`). Thresholds are calibrated on validation normals at 10% FPR and applied once to test.
+  How each detector scores an image (`src/engine/unseen_eval.py`):
+
+  - **A**, VLM: one minus the probability that the VLM gives to `good` when it answers the classify question.
+  - **B**, DINOv2 ridge probe: the probe's score for the most likely seen defect of the same object, minus its score for `good`. The LM is not used.
+  - **C**, patch kNN: the largest distance between any patch of the image and its nearest patch among the normal training images of the same object. Neither defect labels nor the LM are used.
+  - **D** and **E**: an image is flagged when either of the two detectors flags it.
+
+  Each threshold is set so that 10% of the validation normal images are flagged, and is then applied once to the test set.
 </details>
 
 ### <a id="s4-1"></a><a id="u1"></a>4.1 U1. Does the aligned VLM transfer to unseen defect types?
