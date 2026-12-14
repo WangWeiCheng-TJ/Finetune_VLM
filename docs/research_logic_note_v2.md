@@ -407,10 +407,6 @@ Across the 11 VL-3B 5-epoch stitch runs, `swap ΔNLL` correlates strongly with b
 
 **Practical role**: the swap indicator should be used as a **fast, training-free check** (e.g., to detect modality collapse after projector training or post-training INT4 quantization, [O16](#o16)), rather than as a fine-grained ranking criterion among already-aligned front-ends ([O11](#o11)).
 
-### <a id="t-untested"></a>Untested alternative adaptations
-
-Section 3 replaces the frozen visual front-end. Two higher-cost alternatives remain untested: fine-tuning the native Qwen2.5-VL vision encoder with the LM frozen (**T2a**, [O5](#o5)), and unfreezing all weights end-to-end across both architectures (**T3b**, [O10](#o10)).
-
 ---
 
 ## <a id="s4"></a><a id="rq-3-1"></a>4. Where Does the Fine-Tuned System Still Fail? (Unseen Defects and System Mitigation)
@@ -506,13 +502,14 @@ Because no single component solves open-set naming and logical anomalies zero-sh
 
 ## <a id="s5"></a>5. Next Direction: Edge Quantization Fidelity, Domain SSL and Spatial Alignment
 
-Wave 14 rules out two earlier hypotheses: `Qwen2.5-1.5B` already matches the `3.09B` VL-3B decoder without teacher-student output distillation ([Table 6](#table-6), p = 1.00; superseding [O18](#o18)), and 36 queries already outperform 64 while retaining spatial coordinates in the projected tokens ([Table F1](#table-f1)). In addition, inserting an extra linear `LM projector` between a shared visual-token space and different LMs cannot avoid re-alignment because Stage 1 InfoNCE targets each LM's specific frozen word-embedding geometry directly.
+Wave 14 rules out two earlier hypotheses: `Qwen2.5-1.5B` already matches the `3.09B` VL-3B decoder without teacher-student output distillation (no significant difference on `type acc`, p = 1.00, [Appendix E](#appendix-e); superseding [O18](#o18)), and 36 queries already outperform 64 while retaining spatial coordinates in the projected tokens ([Table F1](#table-f1)). In addition, inserting an extra linear `LM projector` between a shared visual-token space and different LMs cannot avoid re-alignment because Stage 1 InfoNCE targets each LM's specific frozen word-embedding geometry directly.
 
-Instead, the empirical bottlenecks point to three concrete engineering steps for edge-cloud defect inspection:
+Instead, the empirical bottlenecks point to four concrete steps for edge-cloud defect inspection:
 
 1. **Compact edge deployment and quantization-blinding audit (`DINOv2 + q36 + Qwen2.5-1.5B`, [O16](#o16))**: combining `Qwen2.5-1.5B` with a 36-query cross-attention projector reduces whole-model weights to ~780 MiB at INT4 and total prefill compute to ~0.14× of native VL-3B (448px). Exporting the vision encoder, resampler and LM separately to Qualcomm AI Hub / Google AI Edge will measure real NPU latency and memory, while `swap ΔNLL` provides a direct check on whether INT8 / INT4 weight or activation quantization induces modality blinding. Testing `DINOv2 ViT-S/14` (~22M params) can compress the front-end further ([O15](#o15)).
 2. **Region-level spatial alignment in Stage 1**: because global mean-pooled InfoNCE fails to teach the LM spatial readout (MCQ Localization 0.858 vs. native 0.920 despite intact token coordinates in [Table F1](#table-f1)), replace global pooling in Stage 1 with spatially anchored alignment, supervising the $6\times 6$ or $8\times 8$ query grid against training-free DINOv2 patch-kNN anomaly heatmaps (`kNN peak` non-center F1 0.572) or coarse quadrant location tokens before replacing the vision backbone ([O22](#o22)).
 3. **In-domain self-supervised pretraining on unlabeled parts ([O15](#o15)) and global-layout features for logical anomalies**: continue DINOv2 SSL pretraining on unlabeled in-domain images (following NV-DINOv2) to sharpen subtle structural cues without annotation cost, and pair local patch features with object-part layout verification to address the 20% miss rate on logical anomalies (`cable_swap`, `misplaced`).
+4. <a id="t-untested"></a>**Adapting the native vision encoder instead of replacing it**: Section 3 replaces the frozen visual front-end. Two higher-cost alternatives remain untested: fine-tuning the native Qwen2.5-VL vision encoder with the LM frozen (**T2a**, [O5](#o5)), and unfreezing all weights end-to-end across both architectures (**T3b**, [O10](#o10)).
 
 ---
 
