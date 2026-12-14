@@ -413,7 +413,7 @@ Across the 11 VL-3B 5-epoch stitch runs, `swap ΔNLL` correlates strongly with b
 
 In real production lines, new defect modes appear after deployment without labelled examples. To stress-test open-set generalisation, we hold out **14 structural defect types** (seed-0 draw; protocol in `docs/wave6_unseen_protocol.md`) from training and validation, evaluating on 83 normal, 174 seen-defect and 256 unseen-defect test images. A second split holds out all **6 logical anomaly types** (85 unseen test images, such as misplaced components or swapped cables).
 
-All results below use the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`). The 2-epoch `Qwen2.5-1.5B` runs on the same hold-outs are in [Appendix D](#appendix-d).
+All results below use the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`).
 
 **Anomaly detectors compared**<sup>[[15]](#fn-15)</sup> (thresholds calibrated at 10% FPR on validation normal images): **A** VLM (`1 − p(good)` from classify log-probs); **B** DINOv2 ridge-probe margin (no LM); **C** patch-level kNN distance to normal training images (no defect labels, no LM); **D** cascade `A OR C`; **E** cascade `A OR B`.
 
@@ -646,7 +646,9 @@ Back to: [T1](#t1) · [3.1](#s3-1) · [3.2](#s3-2) · [3.3](#s3-3)
 
 <a id="table-b1"></a>**Table B1.** Effect of training length on frozen-LM stitch (`stitch_dinov2_resampler_2stage_vl3b`, 224px, L4 / `bf16`): 2 epochs (Wave 13) vs. 5 epochs (Wave 14).
 
-### <a id="appendix-c"></a>Appendix C. Side Experiments (1.5B Development LM, 2 Epochs)
+### <a id="appendix-c"></a>Appendix C. Pure Vision + Pure LLM Setting: Side Experiments (Qwen2.5-1.5B, 2 Epochs)
+
+Appendices C–E collect a separate setting: DINOv2 stitched onto the text-only `Qwen2.5-1.5B-Instruct` LM. The two-stage recipe was first developed here (2 epochs, mixed GPUs), before the main study moved to the Qwen2.5-VL-3B decoder so that the native and the stitched models share one LM. The runs are kept for three reasons. [Appendix C](#appendix-c) holds side experiments that ruled out simpler fixes (norm rescaling, dual encoders, a single linear projection) and the shuffled-caption sanity check behind the swap indicator. [Appendix D](#appendix-d) holds the 2-epoch runs of the recipe, including the unseen-defect hold-outs. [Appendix E](#appendix-e) runs the same recipes on both LMs, to see whether the recipe depends on a multimodal-pretrained decoder. The setting itself is treated as a future direction ([Section 5](#s5)).
 
 #### <a id="appendix-c1"></a>C1. Rescaling visual token norms alone ([stitch_dinov2_mlp_normgate](../configs/stitch_dinov2_mlp_normgate.yaml))
 
@@ -671,7 +673,7 @@ Back to: [T1](#t1) · [3.1](#s3-1) · [3.2](#s3-2) · [3.3](#s3-3)
 
 Back to: [Section 4](#s4) · Details: [Extra Analyses A5](extra_analyses.md#a5)
 
-This setting pairs DINOv2 with the text-only `Qwen2.5-1.5B` LM. It is kept apart from the VL-3B main text and treated as a future direction ([Section 5](#s5)).
+2-epoch runs of the pure vision + pure LLM setting introduced in [Appendix C](#appendix-c).
 
 These 2-epoch runs on text-only `Qwen2.5-1.5B-Instruct` across mixed GPUs motivated the two-stage recipe before Waves 13–14 standardised on 5 epochs and L4 / `bf16`.
 
