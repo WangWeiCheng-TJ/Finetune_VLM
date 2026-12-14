@@ -180,22 +180,21 @@ T1 leaves open why `type acc` stalls at 0.455: either the native visual tokens s
 
 - **Conclusion**: Most of the identification gap sits in the native visual tokens. A linear probe on frozen DINOv2 features names the defect far more often than one on the native tokens, at a fraction of the front-end cost. A smaller share is the LM readout, since native + LoRA still trails a probe on its own tokens for identification.
 
-<a id="fn-6"></a>
+<a id="fn-6"></a><a id="fn-7"></a><a id="fn-8"></a>
 <details>
-  <summary>[6]</summary>
+  <summary>[6–8]</summary>
+
+  **[6]**
+
   - Qwen2.5-VL probe: the native ViT has no CLS token, so only `mean + max` pooling is available.
   - DINOv2 probe: checkpoint `facebook/dinov2-with-registers-base` (ViT-B/14 with 4 register tokens). The probe is computed in-run on the exact same split; the standalone [baseline_dinov2_linear_probe](../configs/baseline_dinov2_linear_probe.yaml) gives 0.765 macro-F1.
-</details>
 
-<a id="fn-7"></a>
-<details>
-  <summary>[7]</summary>
+  **[7]**
+
   T.-H. Lin, H.-J. Chen, Y.-C. Wei et al., "GenAI applications of vision-language models for semiconductor defect classification," in *Metrology, Inspection, and Process Control XXXIX*, Proc. SPIE 13426, pp. 88–102 (2025). [doi:10.1117/12.3064772](https://doi.org/10.1117/12.3064772)
-</details>
 
-<a id="fn-8"></a>
-<details>
-  <summary>[8]</summary>
+  **[8]**
+
   Front-end cost counts the visual front-end only, at the resolution in each row: the native ViT + projector at 448×448 and the frozen DINOv2 `ViT-B/14` at 224×224. Pooling and the ridge classifier are negligible and not counted. With the 7.14M `q64` cross-attention resampler of Section 3, the DINOv2 front-end is 93.7M params and 48.5 GFLOPs at 224px, or 308.5 GFLOPs at 518px ([Table G1](#table-g1)).
 </details>
 
