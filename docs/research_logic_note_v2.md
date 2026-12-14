@@ -127,9 +127,12 @@ If the native visual tokens already encode the defect signal, adapting the LM to
   - **MCQ Defect Classification overstates identification.** It rises by 53% and ends almost twice as high as `type acc`, because MMAD's 4-way question is an easier test of the same skill: it states that a defect exists and often offers options that cannot occur on the object, which the LM can rule out from the wording alone<sup>[[5]](#fn-5)</sup>.
 - **Conclusion**: Adapting the LM alone recovers detection, so the zero-shot detection failure is largely a readout problem. Exact identification still lags, which leaves open whether the native visual tokens carry enough defect detail; [T2](#t2) tests this directly.
 
-<a id="fn-4"></a>
+<a id="fn-4"></a><a id="fn-5"></a>
 <details>
-  <summary>[4]</summary>
+  <summary>[4–5]</summary>
+
+  **[4]**
+
   Relative values are (LoRA − zero-shot) / zero-shot.
 
   - Balanced accuracy: Binary 0.557 → 0.870; MCQ 0.702 → 0.836.
@@ -137,11 +140,9 @@ If the native visual tokens already encode the defect signal, adapting the LM to
   - `type acc` 0.268 → 0.455 (n = 213); MCQ Defect Classification 0.567 → 0.865 (n = 215).
 
   Detailed metrics, including accuracy, precision and recall per class, macro-F1, class-averaged balanced accuracy and confusion counts, are in [Appendix A](#appendix-a): [Table A2](#table-a2) for detection and [Table A3](#table-a3) for identification.
-</details>
 
-<a id="fn-5"></a>
-<details>
-  <summary>[5]</summary>
+  **[5]**
+
   Our classify prompt lists every label of the object, `good` included, and does not say that a defect is present. For a bottle the options are `good`, `broken_large`, `broken_small` and `contamination`, so every wrong option is a sibling defect of the same part.
 
   MMAD's Defect Classification question removes `good` and often fills the other options with defects from other objects. For `bottle/broken_large/000.png` it asks *"There is a defect in the object. What is the type of the defect?"* with the options *Foggy appearance*, *Color fading*, *Broken large* and *Scratched surface*. Only *Broken large* is a bottle defect in DS-MVTec, so the LM can pick it by excluding the other three from their wording, without having to tell `broken_large` from `broken_small` or `contamination`.
@@ -233,17 +234,18 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 
 <a id="diag-swap"></a>**An additional check: does the LM actually use the image? (task-agnostic swap indicator)** Task scores need labels, and even with labels they cannot tell whether a VLM answers from the image or from language priors. We therefore add the **swap indicator**: each image is replaced with another one, and how much the answer changes shows how much the LM relies on the image. It does not depend on any task's scoring rule, so the same check applies to classify, MCQ and caption answers. Its main number is **swap ΔNLL**<sup>[[11]](#fn-11)</sup> (near 0 = the LM ignores the image). The version used here still needs labels: the partner image is a same-object image of a different defect class (`different_label`), and the answer scored is the reference answer. A label-free variant (`random_label_free`) swaps with a random image and scores the model's own greedy answer; it is evaluated for the native runs and pending for the stitch runs (⏳, [O11](#o11)). The companion **cross-image cosine**<sup>[[12]](#fn-12)</sup> needs no labels (near 1 = different images map to nearly the same tokens, i.e. projector collapse).
 
-<a id="fn-11"></a>
+<a id="fn-11"></a><a id="fn-12"></a>
 <details>
-  <summary>[11]</summary>
+  <summary>[11–12]</summary>
+
+  **[11]**
+
   `swap ΔNLL`: under teacher forcing, the increase in the NLL of the reference answer when the true image is replaced by another test image of the same object with a different defect label (`different_label`), averaged over the 503 task samples of a fixed 96-image test subset (`seed = 0`; `src/engine/diagnostics.py`). In `random_label_free` mode the partner image is drawn at random, and the answer scored is the model's own argmax letter or greedy caption on the true image.
 
   An LM that cannot use the image should score 0. A sanity run with shuffled image-answer pairs gives −0.002, as expected ([Appendix C2](#appendix-c2)).
-</details>
 
-<a id="fn-12"></a>
-<details>
-  <summary>[12]</summary>
+  **[12]**
+
   `cross-image cosine`: the mean pairwise cosine similarity of mean-pooled visual tokens across the same 96 test images, after the projector (`src/engine/diagnostics.py`). Raw frozen DINOv2 tokens give 0.274; values near 1.0 mean that different images map to nearly the same tokens.
 </details>
 
