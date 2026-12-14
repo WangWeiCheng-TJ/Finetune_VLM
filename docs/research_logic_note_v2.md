@@ -413,7 +413,7 @@ Across the 11 VL-3B 5-epoch stitch runs, `swap ΔNLL` correlates strongly with b
 
 In real production lines, new defect modes appear after deployment without labelled examples. To stress-test open-set generalisation, we hold out **14 structural defect types** (seed-0 draw; protocol in `docs/wave6_unseen_protocol.md`) from training and validation, evaluating on 83 normal, 174 seen-defect and 256 unseen-defect test images. A second split holds out all **6 logical anomaly types** (85 unseen test images, such as misplaced components or swapped cables).
 
-The VLM learns its notion of "defective" only from seen defect classes, so it may call an unseen defect `good`. To see whether that happens, and whether a signal outside the LM catches what the VLM misses, we compared five anomaly detectors: the VLM itself, a DINOv2 linear probe that bypasses the LM, a patch-level nearest-neighbour (kNN) detector that needs no defect labels at all, and two cascades that flag an image when either of their parts does (VLM or kNN, VLM or probe)<sup>[[15]](#fn-15)</sup>. All results are reported using the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`).
+The VLM learns its notion of "defective" only from seen defect classes, so it may call an unseen defect `good`. To see whether that happens, and whether a signal outside the LM catches what the VLM misses, we compared five anomaly detectors: the VLM itself, a DINOv2 linear probe that bypasses the LM, a patch-level nearest-neighbour (kNN) detector that needs no defect labels at all, and two cascades that flag an image when either of their parts does (VLM or kNN, VLM or probe)<sup>[[15]](#fn-15)</sup>. All results are reported using the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`), retrained from scratch for each hold-out with the held-out types removed from training and validation: frozen LM and + LoRA on the structural hold-out, + LoRA on the logical hold-out, and a 3-shot reference run that adds three labelled images per held-out type.
 
 <a id="fn-15"></a>
 <details>
@@ -430,9 +430,12 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 
 ### <a id="s4-1"></a><a id="u1"></a>4.1 Detecting unseen defects
 
+A defect type never seen in training should still be flagged as abnormal.
+
+- **Experiment**: every detector scores each test image. Its threshold is set on the validation normal images only, so that 10% of them are flagged, and is then applied once to the test set. An unseen defect counts as missed when its score stays at or below the threshold. We report the misses, the false-alarm rate on normal test images at the same threshold, and the threshold-free AUROC between normal and defective test images. Detectors are compared on the same unseen defects with paired exact McNemar tests.
 - **Result & Analysis** (sources: `unseen_report.json` of each run and `results/wave14_summary/unseen_failure_summary.md`) *(supports [F7](#f7))*:
 
-  A defect type never seen in training should still be flagged as abnormal. [Table 7](#table-7) counts how many unseen defects each detector misses at a fixed false-alarm rate on normal parts.
+  [Table 7](#table-7) reveals how many unseen defects each detector misses at a fixed false-alarm rate on normal parts.
 
   | run | VLM miss (test FPR) | probe miss (test FPR) | kNN miss (test FPR) | VLM-or-probe miss / FPR | VLM AUROC | probe AUROC |
   |---|---|---|---|---|---|---|
@@ -450,6 +453,10 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 
 ### <a id="s4-2"></a><a id="u2"></a>4.2 Identifying unseen defects
 
+- **Experiment**: three readouts on the same hold-out runs.
+  - **Naming**: the classify question lists only the seen labels of the object plus `good`, so an unseen defect cannot be named exactly. We record which seen label it receives.
+  - **Description**: on the unseen defects caught by the VLM-or-kNN cascade, the VLM caption is scored against the reference caption on morphology keywords and on location directions<sup>[[17]](#fn-17)</sup>. The baseline copies the caption of the most similar training image in DINOv2 feature space.
+  - **Prompted verification**: for each of 13 held-out structural types *C* (`pill/combined` excluded: only 2 normal training images; 39 episodes over reference draws), the model is asked *"Does this image show the defect C?"*. Positives are test images of *C*, easy negatives are normal images of the same object, and hard negatives are seen defects of the same object. The score is how much more likely the model answers Yes than No, and the threshold is set on validation normal images. The one-shot arms also see one positive and one normal reference image, and the DINOv2 arm compares the image with those references without any LM (`results/w14l4_final_evals/promptable_oneshot_vl3b.json`).
 - **Result & Analysis** *(supports [F7](#f7))*:
   - **Closed-set sibling forcing.** The novel defect name is not among the classify options, so exact naming of unseen types is 0%. The VLM maps an unseen defect onto a visually similar seen defect of the same part, e.g. `bottle/broken_small → broken_large` (73% frozen, 100% LoRA), `hazelnut/crack → cut` (72% / 89%) and `capsule/scratch → faulty_imprint` (43% / 78%). About 10% of unseen structural defects escape as `good` (9.8% frozen, 10.5% LoRA), mostly subtle deformations such as `transistor/bent_lead` (70% / 40%).
 
@@ -462,11 +469,11 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
   | **VL-3B (5ep)** logical + LoRA | **0.53** / 0.46 | **0.72** / 0.64 | 0.13 / 0.10 / 0.32 | 0.14 / 0.13 / 0.14 |
   | **VL-3B (5ep)** ref: 3-shot + LoRA | **0.84** / 0.72 | **0.88** / 0.82 | 0.30 / 0.27 / 0.35 | **0.37** / 0.32 / 0.30 |
 
-  <a id="table-8"></a>**Table 8.** Describing unseen defects caught by the VLM-or-kNN cascade: VLM generated caption vs. copying the nearest training caption (kNN)<sup>[N5](#n5)</sup>. `non-center 4-dir F1` excludes `center` so a constant `"center"` guess scores 0.00; *best const* is the highest possible score of any fixed image-blind direction set on the same images (`0.35` for 5-dir by predicting all directions; `0.30` for non-center; `0.32 / 0.14` on logical).
+  <a id="table-8"></a>**Table 8.** Describing unseen defects caught by the VLM-or-kNN cascade: VLM generated caption vs. copying the nearest training caption (kNN)<sup>[[17]](#fn-17)</sup>. `non-center 4-dir F1` excludes `center` so a constant `"center"` guess scores 0.00; *best const* is the highest possible score of any fixed image-blind direction set on the same images (`0.35` for 5-dir by predicting all directions; `0.30` for non-center; `0.32 / 0.14` on logical).
 
   - **Local visual descriptions transfer across defect classes.** On unseen structural defects, `VL-3B + LoRA` beats nearest-neighbour caption retrieval by 46% in morphology recall, 11% in morphology precision and 37% in non-center direction F1, and its direction F1 is 32% above the best image-blind constant answer<sup>[[16]](#fn-16)</sup>. Cracks, scratches and stains recur across objects, so the aligned LM describes what an unseen structural anomaly looks like and roughly where it sits, even without its class name.
 
-  Naming the new defect in the prompt (*"Does this image show the defect C?"*) is the cheapest fix. To test it, [Table 9](#table-9) asks about each of 13 held-out structural types (`pill/combined` excluded: only 2 normal training images; 39 episodes, `results/w14l4_final_evals/promptable_oneshot_vl3b.json`) and also shows the model seen defects of the same part as hard negatives.
+  Naming the new defect in the prompt is the cheapest fix. [Table 9](#table-9) tests whether the VLM follows that name.
 
   | verification arm | AUROC vs. normal | AUROC vs. hard neg. (seen defects) | recall @ 10% val FPR | FPR on normal | **FPR on hard neg.** | wrong-cond. flip rate |
   |---|---|---|---|---|---|---|
@@ -480,6 +487,13 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
   - **The fine-tuned VLM ignores the condition name.** `stitch VL-3B + LoRA` separates defects from normal parts well, but **fires on 87.4% of seen hard-negative defects of the same object**. Fine-tuning turns the Yes / No query into a generic anomaly detector that answers *"Yes"* whenever any defect is visible. One positive and one normal reference image for native VL-3B, or a training-free DINOv2 prototype, lower the hard-negative false-alarm rate by 65% and 47%, though telling sibling defects apart stays noisy (AUROC 0.68\~0.70)<sup>[[16]](#fn-16)</sup>.
 
 - **Conclusion**: the VLM cannot name an unseen defect and does not read a defect name given in the prompt, but it still describes what the defect looks like and roughly where it sits.
+
+<a id="fn-17"></a>
+<details>
+  <summary>[17]</summary>
+  - Morphology recall / precision: the share of morphology keywords (fixed vocabulary of defect shapes) in the reference caption that the generated caption also contains, and the share of the generated keywords that appear in the reference (`scripts/unseen_failure_summary.py`).
+  - Location directions: the ground-truth mask centroid and each location word in the caption are mapped to directions among top, bottom, left, right and center on a 3×3 grid; a corner cell counts as two edge directions, and center is the middle cell only. `5-dir F1` averages F1 over the five directions; always predicting all five gives at most 0.35. `non-center 4-dir F1` averages over the four edge directions, so always answering center scores 0; the best constant answer scores 0.30.
+</details>
 
 ### <a id="s4-3"></a>4.3 System-level mitigation
 
@@ -582,7 +596,6 @@ Priority items for the next iteration are marked ⬆.
 ## <a id="notes"></a>Notes
 
 - <a id="n2"></a>**N2. `val NLL`.** Token-weighted mean reference-answer NLL on the validation split with the true image after each epoch (`src/engine/trainer.py::mean_answer_nll`), used for checkpoint selection. Comparable only across runs sharing the same LM tokenizer and decoder.
-- <a id="n5"></a>**N5. Unseen defect morphology and direction metrics.** Morphology precision / recall measure fixed-vocabulary defect-shape keyword overlap against reference captions on unseen defects caught by the VLM-or-kNN cascade (`scripts/unseen_failure_summary.py`). For spatial location, ground-truth mask cells and caption location claims are mapped to subsets of `{top, bottom, left, right, center}` (corners hold two edge directions; `center` applies only to the middle 3×3 cell). `5-dir F1` averages macro-F1 across all five directions (where predicting all five directions constantly yields an image-blind upper bound of 0.35), whereas `non-center 4-dir F1` averages across the four edge directions (constant `center` scores 0.00; best constant edge subset scores 0.30).
 
 ---
 
@@ -764,7 +777,7 @@ MCQ Defect Localization is the one view where native + LoRA beats every aligned 
 | proj: cross-attention `q64`, 518px | 64 | 0.087 | 0.138 | 0.616 | 0.587 | 0.549 |
 | DINOv2 patch `kNN peak`, 224px (no training) | – | 0.104 | 0.164 | 0.575 | **0.591** | **0.572** |
 
-<a id="table-f1"></a>**Table F1.** Spatial coordinate ridge probe on defective test images (n = 219; train / val = 788 / 219, $\lambda$ selected on val; `@224px` / `@518px` use `bf16` features matching the stitch runs). Lower MAE / L2 is better; `non-center F1` averages over the four edge directions so a constant `center` guess scores 0.000<sup>[N5](#n5)</sup>.
+<a id="table-f1"></a>**Table F1.** Spatial coordinate ridge probe on defective test images (n = 219; train / val = 788 / 219, $\lambda$ selected on val; `@224px` / `@518px` use `bf16` features matching the stitch runs). Lower MAE / L2 is better; `non-center F1` averages over the four edge directions so a constant `center` guess scores 0.000<sup>[[17]](#fn-17)</sup>.
 
 - **Mechanism conclusion**: the projector does not erase spatial coordinates; rather, **the LM is never taught how to read spatial coordinates out of the resampled grid**. Native Qwen2.5-VL benefits from large-scale 2D-RoPE spatial grounding pretraining between its native ViT and LM, whereas our Stage 1 InfoNCE pools all $Q$ queries into a single global mean vector before matching the caption, providing zero region-to-word supervision ([F11](#f11)).
 
