@@ -490,3 +490,153 @@ D:\Program\python.exe scripts/frontend_cost.py --out-dir results/frontend_cost
 ### 偏離規格
 
 無(只讀config與manifest)。
+
+---
+
+## <a id="a8"></a>A8. Wave 14結果整理進research note(重算兩層指標、配對McNemar、unseen失敗標籤)
+
+**狀態**:🟧 待驗證;`scripts/paired_mcnemar_runs.py`未寫測試;尚未commit。
+
+### 摘要
+
+把Wave 14(VL-3B語言端,5 epoch,L4 / bf16)的12個run與`results/w14l4_final_evals/`的三份離線評測填進research note:Table 4補native swap ΔNLL與5-epoch凍結LM列;新增3.6(Table 9 projector build-up、Table 10 token數與LM大小、Table 11 spatial coordinate probe);Section 4的Table 12、13、15加VL-3B列，新增Table 14(prompt / one-shot驗證)。只填數字，分析文字與🔁標記未改。
+
+### 動機
+
+- 使用者要求「重新撈一次現在的結果，還不用分析，更新到現在的md」。
+- Section 3的表用的是Binary balanced accuracy(pooled)與type acc(pooled,排除toothbrush),pipeline的`results_summary.md`沒有這兩欄，要用A1 / A2的script重算。
+
+### 變更內容
+
+| 檔案 | 類型 | 說明 |
+|---|---|---|
+| [scripts/defect_presence_prf.py](../scripts/defect_presence_prf.py) | 修改 | 印出時precision為None(某類從未被預測，如one-stage + LoRA)會TypeError;改成印`n/a`,JSON輸出不變 |
+| [scripts/paired_mcnemar_runs.py](../scripts/paired_mcnemar_runs.py) | 新增 | 兩個run逐張配對的exact McNemar(binary、type、各MCQ題型),option重建沿用`defect_presence_prf.py` |
+| [configs/eval/unseen_failure_summary_wave14.json](../configs/eval/unseen_failure_summary_wave14.json) | 新增 | `scripts/unseen_failure_summary.py`的`--config`,指向4個Wave 14 unseen / logical / few-shot run |
+| `results/defect_presence_prf/wave14.json`、`w14_1p5b_vs_3b.json` | 新增(輸出) | Binary P / R / balanced accuracy |
+| `results/per_object_breakdown/wave14.json`、`w14_1p5b_vs_3b.json` | 新增(輸出) | type acc pooled |
+| `results/wave14_summary/unseen_failure_summary.{json,md}` | 新增(輸出) | VL-3B unseen run的失敗標籤與五方向位置F1 |
+| [docs/research_logic_note.md](research_logic_note.md#s3-6) | 修改 | 見摘要;舊Table 9–11改號為12、13、15;O11、O12、O14、O17、O20更新狀態 |
+
+### 時間軸與commit
+
+| 時間(UTC+8) | 事件 | commit |
+|---|---|---|
+| 2026-12-11 ~ 12 | Wave 14 Colab run(bundle) | `8a74a1ae99a9e97831f2afa0131b51b2153f2e3a` |
+| 2026-12-12 | spatial coordinate probe | `caf84f98dcb69f1d61ebe003492e6a81ce0f7961` |
+| 2026-12-12 | 重算與填表(本條) | 尚未commit(HEAD為`caf84f9`) |
+
+### 重跑
+
+```powershell
+$M = "<mmad.json路徑>"; $R = Get-ChildItem -Directory results/w14l4-*/* | Where-Object { Test-Path "$_/predictions.jsonl" } | ForEach-Object FullName
+D:\Program\python.exe scripts/defect_presence_prf.py --mmad-json $M --out results/defect_presence_prf/wave14.json $R
+D:\Program\python.exe scripts/per_object_breakdown.py --mmad-json $M --out results/per_object_breakdown/wave14.json $R
+D:\Program\python.exe scripts/paired_mcnemar_runs.py --mmad-json $M results/w14l4-1p5b-q64-e5/stitch_dinov2_resampler_2stage_lora__bf16__epochs5 results/w13l4-vl3b-2stage-lora-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5
+D:\Program\python.exe scripts/unseen_failure_summary.py --config configs/eval/unseen_failure_summary_wave14.json
+```
+
+Table 12 / 13的VL-3B列直接讀各run的`unseen_report.json`:`detectors.{A_vlm,B_probe,C_knn}.miss.unseen`(logical run用`unseen_logical`)、`E_vlm_or_probe.test_fpr`、`*.auroc`、`explanation.morphology`;位置F1讀`results/wave14_summary/unseen_failure_summary.md`的「caught by `D_cascade`」列。Table 14讀`promptable_oneshot_vl3b.json`的`arms.*.headline`(`recall_at_fpr_0.1`、`neg_fpr_at_fpr_0.1`)。
+
+### Reviewer檢查清單
+
+- [ ] 同一抽取方式套在開發期4個unseen run,數字等於note原本Table 12 / 13的開發列(已對過，只有logical kNN precision 0.62 vs. 原表0.63,四捨五入差)。
+- [ ] 每個run的binary n = 302(unseen / few-shot另計),`results_summary.md`第5節「跳過的run」皆為「無」。
+- [ ] 86-way macro-F1、MCQ、swap ΔNLL、cross-image cos照抄`results_summary.md`;best val NLL照抄manifest `metrics.train.best_val_nll`。
+- [ ] native swap ΔNLL與stitch同一組96張圖(`sample_ids_sha256`相同)、`different_label`模式。
+
+### 當時結果
+
+見research note Table 4、9–15。
+
+### 限制
+
+- 全部單seed。
+- Table 11的raw grid只取`@224px` / `@518px`列;報告裡另有無後綴的`raw_gridN`列(數字略異),定義未查，沒放進note。
+- token數變化的成本(GFLOPs、KV cache)未重算。
+
+### 偏離規格
+
+- `scripts/defect_presence_prf.py`改了印出格式(None → `n/a`),計算與JSON不變;沒有測試改動。
+- 沒有跳過或改config重跑的run。
+
+## <a id="a9"></a>A9. LM LoRA在epoch對齊後的配對McNemar(3.3 / F6)
+
+### 目的
+
+3.3原本比較frozen LM(2 epochs)與+ LoRA(5 epochs),LoRA和epoch數一起變。Wave 14補了5 epochs的frozen LM run,用同一組測試圖做配對檢定，看LoRA本身的效果。
+
+### 時間線
+
+- 2026-12-13:跑`scripts/paired_mcnemar_runs.py`(沿用A8新增的腳本，無code改動，HEAD `caf84f9`,工作區有未commit的文件改動)。
+
+### 重跑指令
+
+```
+D:\Program\python.exe -X utf8 scripts/paired_mcnemar_runs.py --mmad-json <HF cache>/datasets--jiang-cc--MMAD/snapshots/13e5c0e403fb9c9a09babfab20027bc03736fb97/mmad.json results/w14l4-vl3b-2stage-frozen-e5/stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5 results/w13l4-vl3b-2stage-lora-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5
+```
+
+A = frozen LM(commit `8a74a1a`),B = + LoRA(commit `3078560`),兩者皆5 epochs、L4 / bf16。
+
+### 當時結果
+
+| 任務 | n | A | B | A-only / B-only | p |
+|---|---|---|---|---|---|
+| binary | 302 | 0.967 | 0.940 | 10 / 2 | 0.039 |
+| type | 213 | 0.737 | 0.695 | 21 / 12 | 0.163 |
+| MCQ Anomaly Detection | 302 | 0.960 | 0.950 | 6 / 3 | 0.508 |
+| MCQ Defect Classification | 215 | 0.935 | 0.949 | 7 / 10 | 0.629 |
+| MCQ Defect Description | 217 | 0.922 | 0.931 | 10 / 12 | 0.832 |
+| MCQ Defect Localization | 212 | 0.840 | 0.854 | 17 / 20 | 0.743 |
+
+### Reviewer檢查清單
+
+- [ ] A / B的binary與type準確率和note Table 4一致(balanced 0.966 / 0.933;type 0.737 / 0.695)。
+- [ ] 兩個run的sample id相同(腳本會assert)。
+
+### 限制
+
+- 單seed;六個任務各自檢定，未做多重比較校正(binary p = 0.039校正後不顯著)。
+- 兩個run的code commit不同。
+
+### 偏離規格
+
+- 無。沒有跳過或改config重跑的run;沒有code與測試改動。
+
+## <a id="a10"></a>A10. Table 5 / 7 的frozen-LM列換成5 epochs run
+
+### 目的
+
+Table 4 的主表只留5 epochs run 之後,Table 5(對native LoRA 5ep的配對McNemar)與Table 7(caption與各類MCQ)的frozen-LM列仍是2 epochs run。改用Wave 14的5 epochs frozen-LM run重算，讓主文只有一個frozen-LM run。
+
+### 時間線
+
+- 2026-12-13:新增兩個eval config,沿用既有腳本重跑(無code改動，HEAD `caf84f9`)。
+
+### 重跑指令
+
+```
+D:\Program\python.exe -X utf8 scripts/wave13_mcnemar_and_two_level.py --config configs/eval/wave13_frozen_e5_mcnemar.json
+D:\Program\python.exe -X utf8 scripts/reasoning_dimension_report.py --config configs/eval/wave13_frozen_e5_reasoning.json
+```
+
+兩個config只把`stitch_vl3b_frozen`與`dinov2_inrun_probe`改指`w14l4-vl3b-2stage-frozen-e5/stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5`,其餘run與預設相同;輸出到`results/wave13_frozen_e5_summary/`,不覆蓋`results/wave13_summary/`。
+
+### 當時結果
+
+- 9 / 9 run evaluated,0 skipped;5 / 5 pairs evaluated。reasoning:7 run evaluated,2個probe not applicable。
+- frozen 5ep vs. native LoRA 5ep:classification 0.805 / 0.576(p = 2.1e-13),anomaly 0.967 / 0.871(p = 4.2e-7),type_id 0.737 / 0.455(p = 1.4e-11),MCQ 0.919 / 0.894(p = 0.047)。
+- caption:BLEU-4 0.519、ROUGE-L 0.754、location R / P 0.614 / 0.665、morphology R / P 0.784 / 0.861;MCQ AD 0.960、Classification 0.935、Localization 0.840、Description 0.922。
+
+### Reviewer檢查清單
+
+- [ ] 其他run(native、224 LoRA、518 LoRA、InfoNCE-only、CE-only)的數字與`results/wave13_summary/`相同。
+- [ ] 每個數字都由腳本從`predictions.jsonl`重算並與manifest比對(腳本內建assert)。
+
+### 限制
+
+- 單seed;frozen 5ep run(commit `8a74a1a`)與其他run(`3078560`)code commit不同。
+
+### 偏離規格
+
+- 無。沒有跳過或改config重跑的run;沒有code與測試改動。新增兩個eval config。

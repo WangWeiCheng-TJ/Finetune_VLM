@@ -1,0 +1,46 @@
+{
+  "out": "docs/figures/convergence_grid_e5.png",
+  "values_out": "results/convergence_grid/convergence_grid_values.json",
+  "title": "5-epoch training on the same Qwen2.5-VL-3B LM: train loss per step and val NLL per epoch",
+  "smooth": 20,
+  "grid": [
+    4,
+    2
+  ],
+  "ylim": [
+    0,
+    3.0
+  ],
+  "expected_steps": 1725,
+  "expected_epochs": 5,
+  "runs": [
+    {
+      "label": "Native + LoRA",
+      "run_dir": "results/w13l4-native-lora-e5/baseline_native_vlm_lora__bf16__epochs5"
+    },
+    {
+      "label": "DINOv2 224, frozen LM (64 tok)",
+      "run_dir": "results/w14l4-vl3b-2stage-frozen-e5/stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"
+    },
+    {
+      "label": "DINOv2 224 + LoRA (64 tok)",
+      "run_dir": "results/w13l4-vl3b-2stage-lora-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5"
+    },
+    {
+      "label": "DINOv2 224 + LoRA (36 tok)",
+      "run_dir": "results/w14l4-vl3b-q36-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__q36"
+    },
+    {
+      "label": "DINOv2 518 + LoRA (64 tok)",
+      "run_dir": "results/w13l4-vl3b-hires518-lora-e5/stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"
+    },
+    {
+      "label": "Stage 1 InfoNCE-only",
+      "run_dir": "results/w13l4-vl3b-s1-infonce-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_infonce_only__epochs5"
+    },
+    {
+      "label": "Stage 1 CE-only",
+      "run_dir": "results/w13l4-vl3b-s1-ce-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_ce_only__epochs5"
+    }
+  ]
+}
