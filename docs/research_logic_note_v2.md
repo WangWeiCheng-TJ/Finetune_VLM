@@ -57,7 +57,7 @@ We first evaluate the native model zero-shot across binary detection, fine-grain
   </details>
 ### <a id="s1-results"></a>Results & Analysis (native zero-shot)
 
-Each task view is scored against its random baseline:
+To see whether the native VLM does better than guessing, each task view is scored against its random baseline:
 
 | dimension | metric | native zero-shot | random baseline |
 |---|---|---:|---:|
@@ -72,7 +72,7 @@ Each task view is scored against its random baseline:
 - **Prompt framing shifts zero-shot detection.** Asking Yes / No directly (MCQ) yields 0.702 balanced accuracy, whereas inferring presence from a defect-type option list drops balanced accuracy to 0.557 ([F3](#f3)). Presenting a list of defect names biases the unadapted model towards selecting a defect.
 - **Fine-grained identification and description are near floor.** `type acc` (0.268) sits barely above uniform-guess chance (0.169), 86-way macro-F1 is 0.155, and free-form captions carry almost no valid location or morphology terms (external benchmark context noted in [O3](#o3)).
 
-[Figure 1](#figure-1) shows the same numbers per task view. Per-object breakdowns appear in [Table A1](#table-a1); full detection counts appear in [Table A2](#table-a2) and caption metrics in [Table 4](#table-4).
+The table mixes readouts of different difficulty, so [Figure 1](#figure-1) separates the MCQ and the free-form readout of each task view. Per-object breakdowns appear in [Table A1](#table-a1); full detection counts appear in [Table A2](#table-a2) and caption metrics in [Table 4](#table-4).
 
 ![Figure 1](figures/task_scatter/step1_native_vlm.png)
 
@@ -108,7 +108,7 @@ If the native visual tokens already encode the defect signal, adapting the LM to
 
 - **Experiment**: [baseline_native_vlm_lora](../configs/baseline_native_vlm_lora.yaml) with the `epochs5` and `bf16` overlays: 5 epochs, checkpoint selected by validation NLL (val NLL 0.794 → 0.512, plateauing across epochs 4–5; [Figure B1](#figure-b1)).
 
-  [Figure 2](#figure-2) shows which parts of the native VLM are trained.
+  To test the LM readout alone, only LoRA adapters inside the LM are trained ([Figure 2](#figure-2)).
 
   ![Figure 2](figures/Framework_LoRA.png)
 
@@ -116,7 +116,7 @@ If the native visual tokens already encode the defect signal, adapting the LM to
 
 - **<a id="rq-2-1-t1-analysis"></a><a id="t1-analysis"></a>Result & Analysis** (recomputed from `predictions.jsonl` via [Extra Analyses A1](extra_analyses.md#a1), [A2](extra_analyses.md#a2), [A6](extra_analyses.md#a6)) *(supports [F2](#f2))*:
 
-  [Figure 3](#figure-3) adds native + LoRA to the four task views of [Figure 1](#figure-1).
+  To see whether adapting the LM fixes each failure found in Section 1, [Figure 3](#figure-3) adds native + LoRA to the same four task views as [Figure 1](#figure-1).
 
   ![Figure 3](figures/task_scatter/step2_adapt_lm.png)
 
@@ -155,7 +155,7 @@ T1 leaves open why `type acc` stalls at 0.455: either the native visual tokens s
   - <a id="rq-2-1-t2-qwen-probe"></a><a id="t2-qwen-probe"></a>**Qwen2.5-VL probe** ([baseline_qwen25_vl_linear_probe](../configs/baseline_qwen25_vl_linear_probe.yaml)): the 256 post-projector tokens that the native LM receives for a 448×448 image, pooled by `mean + max`<sup>[[6]](#fn-6)</sup>.
   - **DINOv2 probe**: frozen DINOv2 ViT-B/14 at 224×224, pooled by `CLS + mean + max`<sup>[[6]](#fn-6)</sup>. DINOv2 is self-supervised and keeps local patch detail, and it is already used for semiconductor defect inspection<sup>[[7]](#fn-7)</sup>.
 
-  [Figure 4](#figure-4) shows the two probes side by side.
+  To take the LM out of the comparison, both front-ends feed the same linear classifier ([Figure 4](#figure-4)).
 
   ![Figure 4](figures/Framework_CompareVision.png)
 
@@ -163,7 +163,7 @@ T1 leaves open why `type acc` stalls at 0.455: either the native visual tokens s
 
 - **Result & Analysis** (source: `results/wave13_frozen_e5_summary/wave13_report.md` and `probe_predictions.jsonl`) *(supports [F5](#f5), [F10](#f10))*:
 
-  [Table 1](#table-1) compares the two probes with the native VLM, before and after LoRA, on the same test images.
+  If the probe on native tokens beats native + LoRA, the LM loses information that the tokens carry. If the DINOv2 probe beats the native probe, the native tokens carry less. [Table 1](#table-1) puts the three side by side.
 
   | system | Det. bal. acc | type acc | 86-way acc | 86-way macro-F1 | cross-object errors | trained on train split | front-end params | front-end GFLOPs |
   |---|---|---|---|---|---|---|---|---|
@@ -253,7 +253,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 - **Experiment**: compare native zero-shot and native LoRA (448px) against three 5-epoch two-stage DINOv2 runs sharing the exact same Qwen2.5-VL-3B LM: [stitch_dinov2_resampler_2stage_vl3b](../configs/stitch_dinov2_resampler_2stage_vl3b.yaml) (224px, frozen LM, `epochs5`), [stitch_dinov2_resampler_2stage_lora_vl3b](../configs/stitch_dinov2_resampler_2stage_lora_vl3b.yaml) (224px, + LoRA) and [stitch_dinov2_resampler_hires518_2stage_lora_vl3b](../configs/stitch_dinov2_resampler_hires518_2stage_lora_vl3b.yaml) (518px, DINOv2's native pretraining resolution yielding 1,369 patches compressed into 64 tokens, + LoRA).
 - **Result & Analysis** (sources: `results/wave13_frozen_e5_summary/wave13_report.md`, `reasoning_report.md`, Wave 14 manifests and `results/w14l4_final_evals/native_swap_{zero,lora_e5}.json`) *(supports [F5](#f5), [F6](#f6), [F11](#f11))*:
 
-  We first compare the DINOv2 runs with the native model on the four task views of Section 1 ([Figure 6](#figure-6)).
+  We first check whether the probe gains of Section 2 carry over to the full VLM on every task view ([Figure 6](#figure-6)).
 
   ![Figure 6](figures/task_scatter/step3_swap_vision.png)
 
@@ -261,7 +261,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 
   - **Overview.** On presence, type and appearance, all three DINOv2 runs sit above and to the right of both native points. On location they write better captions but answer the MCQ less accurately than native + LoRA, which [Table 4](#table-4) breaks down.
 
-  [Table 2](#table-2) lists the detection and identification metrics, the swap indicator and the front-end cost of each front-end.
+  The scatter shows the direction but not the size of each gain, nor whether the LM actually uses the image. [Table 2](#table-2) adds the metrics, the swap indicator and the front-end cost.
 
   | front-end | LM | Det. bal. acc | type acc | MCQ cls | 86-way macro-F1 | cross-image cos<sup>[[12]](#fn-12)</sup> | swap ΔNLL<sup>[[11]](#fn-11)</sup> | label-free swap ΔNLL | front-end params | front-end GFLOPs |
   |---|---|---|---|---|---|---|---|---|---|---|
@@ -273,9 +273,9 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 
   <a id="table-2"></a>**Table 2.** Same Qwen2.5-VL-3B LM behind each visual front-end (302 test images). Every row except native zero-shot is trained for 5 epochs. Front-end cost is per image at the listed resolution; every row shares the same 3,086M LM (LoRA merged at inference)<sup>[[8]](#fn-8)</sup>.
 
-  - **Replacing the visual front-end unlocks fine-grained identification.** With the LM held fixed, `type acc` rises by 53\~69% over native + LoRA across the three DINOv2 runs (all p < 1e-7, [Table 3](#table-3)), and swap ΔNLL grows about fourfold, so the LM now relies on the image. The 518px run gives the largest gain.
+  - **Replacing the visual front-end unlocks fine-grained identification.** With the LM held fixed, `type acc` rises by 53\~69% over native + LoRA across the three DINOv2 runs (all p < 1e-7, [Table 3](#table-3)), and swap ΔNLL rises by 276\~342%, so the LM now relies on the image. The 518px run gives the largest gain (+69% `type acc`).
 
-  [Table 3](#table-3) tests each DINOv2 run against native + LoRA on the same test items.
+  All runs share one split and one seed, so a gain in [Table 2](#table-2) could still be noise. [Table 3](#table-3) tests each DINOv2 run against native + LoRA on the same test items.
 
   | stitch run (A) vs. native LoRA 5ep (B) | classify 86-way (n = 302) | anomaly binary (n = 302) | type_id (n = 213) | MCQ all types (n = 946) |
   |---|---|---|---|---|
@@ -287,7 +287,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 
   - **After Stage 1 alignment, LM LoRA adds no identification gain.** Relative to the frozen-LM run, adding LoRA leaves `type acc` and every MCQ type statistically unchanged, and lowers 86-way accuracy by 6% (p = 0.034) and binary accuracy by 3% (p = 0.039)<sup>[[13]](#fn-13)</sup>. It does lower validation NLL by 12% and cross-image cosine by 75%, so a better NLL here does not mean better identification. An earlier apparent gain from LoRA ([Table B1](#table-b1)) compared 2 epochs against 5. Adapting the front-end alone already beats adapting the LM alone by 62% in `type acc`.
 
-  [Table 4](#table-4) breaks the two reasoning views down into caption quality and MCQ accuracy by question type.
+  [Figure 6](#figure-6) shows one keyword metric per reasoning view. To find where the native model still leads, [Table 4](#table-4) adds caption quality and MCQ accuracy by question type.
 
   | run | BLEU-4 | ROUGE-L | location R / P | morphology R / P | MCQ Anomaly | MCQ Classification | MCQ Localization | MCQ Description |
   |---|---|---|---|---|---|---|---|---|
@@ -304,7 +304,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 
   - **Captions improve, but native + LoRA still leads on MCQ Defect Localization.** Every aligned DINOv2 run beats native + LoRA on caption ROUGE-L, morphology recall and caption location recall ([Table 4](#table-4)), yet trails it on MCQ Defect Localization by 7\~9%. More or fewer queries do not close this gap ([Section 3.2.3](#s3-6)), and a coordinate probe shows that the projector output still encodes where the defect is ([Appendix F](#appendix-f)). The likely cause is that the LM is never taught to read coordinates out of the resampled grid: native Qwen2.5-VL is pretrained with 2D-RoPE spatial grounding, whereas Stage 1 InfoNCE matches one global mean vector to the caption and gives no region-to-word supervision ([F11](#f11)).
 
-  [Figure 7](#figure-7) puts 86-way macro-F1 and caption ROUGE-L side by side for every front-end that shares the LM, with the linear probes as reference.
+  To check whether the VLM reads out as much as its own features allow, [Figure 7](#figure-7) sets the macro-F1 and caption ROUGE-L of each front-end against a linear probe and nearest-neighbour caption retrieval on the same features.
 
   ![Figure 7](figures/wave14_same_lm_comparison.png)
 
@@ -329,7 +329,7 @@ Each ablation changes one part of the recipe in [Figure 5](#figure-5) and keeps 
 
 #### <a id="s3-3"></a><a id="t2b-lora"></a><a id="rq-2-1-t3"></a>3.2.1 One-stage vs. two-stage training
 
-[Table 5](#table-5) builds the recipe up one step at a time, from one-stage projectors to two-stage cross-attention.
+To see which part of the recipe is needed, [Table 5](#table-5) builds it up one step at a time, from one-stage projectors to two-stage cross-attention.
 
   | projector | stages | LM | visual tokens | Det. bal. acc | type acc | MCQ cls | 86-way macro-F1 | cross-image cos<sup>[[12]](#fn-12)</sup> | swap ΔNLL<sup>[[11]](#fn-11)</sup> | best val NLL<sup>[N2](#n2)</sup> |
   |---|---|---|---|---|---|---|---|---|---|---|
@@ -353,7 +353,7 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 - **Experiment**: repeat the 224px LoRA 5-epoch stitch run retaining only one Stage 1 loss (and its corresponding 0.1× Stage 2 anchor): `stage1_infonce_only` (`cls_weight = 0`) versus `stage1_ce_only` (`contrastive_weight = 0`).
 - **Result & Analysis** *(supports [F8](#f8))*:
 
-  [Table 6](#table-6) compares the full Stage 1 with each of its two losses alone.
+  Stage 1 has two losses, so [Table 6](#table-6) trains with each one alone to find which carries the gain.
 
   | Stage 1 objective | Det. bal. acc | Binary acc | type acc | MCQ cls | 86-way macro-F1 | cross-image cos<sup>[[12]](#fn-12)</sup> | swap ΔNLL<sup>[[11]](#fn-11)</sup> | best val NLL<sup>[N2](#n2)</sup> |
   |---|---|---|---|---|---|---|---|---|
@@ -369,7 +369,7 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 
 #### <a id="s3-6"></a>3.2.3 Token budget and grid-preserving projector
 
-[Table 7](#table-7) varies the number of queries and replaces cross-attention with a grid-preserving pixel-shuffle projector.
+[Section 3.1](#s3-1) left open whether 64 tokens limit localization. [Table 7](#table-7) varies the number of queries and replaces cross-attention with a grid-preserving pixel-shuffle projector.
 
   | projector | LM | visual tokens | Det. bal. acc | type acc | MCQ cls | 86-way macro-F1 | MCQ Localization | caption loc. recall | swap ΔNLL<sup>[[11]](#fn-11)</sup> | best val NLL<sup>[N2](#n2)</sup> |
   |---|---|---|---|---|---|---|---|---|---|---|
@@ -385,7 +385,7 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 
 ### <a id="swap-tracks"></a><a id="t2b-swap-tracks"></a>The swap indicator as a check for an LM that ignores the image (not a fine-grained model selector)
 
-[Figure 8](#figure-8) plots `type acc` against swap ΔNLL for every 5-epoch VL-3B run.
+To see whether the swap indicator can also rank models, [Figure 8](#figure-8) plots `type acc` against swap ΔNLL for every 5-epoch VL-3B run.
 
   ![Figure 8](figures/wave14_swap_blinding_gate.png)
 
@@ -417,7 +417,7 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
   | run | A VLM miss (test FPR) | B probe miss (test FPR) | C kNN miss (test FPR) | E (A OR B) miss / FPR | A AUROC | B AUROC |
 
-  [Table 8](#table-8) counts how many unseen defects each detector misses at a fixed false-alarm rate on normal parts.
+  A defect type never seen in training should still be flagged as abnormal. [Table 8](#table-8) counts how many unseen defects each detector misses at a fixed false-alarm rate on normal parts.
 
   |---|---|---|---|---|---|---|
   | **VL-3B (5ep)** frozen LM | **10 / 256 (3.9%)** (0.13) | 12 / 256 (4.7%) (0.02) | 29 / 256 (11.3%) (0.11) | 3 / 256 / 0.14 | 0.971 | **0.986** |
@@ -435,7 +435,7 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
   | run | morphology recall (VLM / kNN) | morphology precision (VLM / kNN) | location 5-dir F1 (VLM / kNN / best const) | location **non-center 4-dir F1** (VLM / kNN / best const) |
 
-  [Table 9](#table-9) checks whether the VLM describes the caught unseen defects better than copying the nearest training caption.
+  Catching an unseen defect is only half the job. [Table 9](#table-9) checks whether the VLM also describes it better than copying the nearest training caption.
 
   |---|---|---|---|---|
   | **VL-3B (5ep)** frozen LM | **0.46** / 0.41 | **0.65** / 0.64 | 0.28 / 0.25 / 0.35 | **0.35** / 0.29 / 0.30 |
@@ -476,7 +476,7 @@ Because no single component solves open-set naming and logical anomalies zero-sh
 
   | VL-3B (5ep) run | gate mode | correct-type match (desired high) | wrong-type refusal (desired high) | normal FP refusal | unseen held-out refusal |
 
-  [Table 11](#table-11) reports how often each refusal gate rejects a wrong VLM label.
+  The VLM cannot name an unseen defect, so a wrong label should be refused rather than trusted. [Table 11](#table-11) measures how often each gate does so.
 
   |---|---|---|---|---|---|
   | stitch 224px + LoRA (`q64`) | text-only | 97.4% (149/153) | 0.0% (0/55) | 57.1% (4/7) | – |
