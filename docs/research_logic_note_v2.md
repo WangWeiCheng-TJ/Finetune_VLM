@@ -278,7 +278,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 
   - **After Stage 1 alignment, LM LoRA adds no identification gain.** Relative to the frozen-LM run, adding LoRA leaves `type acc` and every MCQ type statistically unchanged, and lowers 86-way accuracy by 6% (p = 0.034) and binary accuracy by 3% (p = 0.039)<sup>[[13]](#fn-13)</sup>. It does lower validation NLL by 12% and cross-image cosine by 75%, so a better NLL here does not mean better identification. An earlier apparent gain from LoRA ([Table B1](#table-b1)) compared 2 epochs against 5. Adapting the front-end alone already beats adapting the LM alone by 62% in `type acc`.
 
-  [Figure 6](#figure-6) shows one keyword metric per reasoning view. To find where the native model still leads, [Table 3](#table-3) adds caption quality and MCQ accuracy by question type.
+  While [Figure 6](#figure-6) shows one keyword metric per reasoning view, [Table 3](#table-3) further considers caption quality and MCQ accuracy by question type to find where the native model still leads.
 
   | run | BLEU-4 | ROUGE-L | location R / P | morphology R / P | MCQ Anomaly | MCQ Classification | MCQ Localization | MCQ Description |
   |---|---|---|---|---|---|---|---|---|
