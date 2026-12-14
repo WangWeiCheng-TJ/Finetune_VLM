@@ -430,6 +430,8 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 
 ### <a id="s4-1"></a><a id="u1"></a>4.1 Does the aligned VLM transfer to unseen defect types?
 
+Section 3 shows that the aligned VLM identifies the defect types it was trained on. On a production line, new defect types appear after deployment. For the 14 held-out structural types, this subsection asks two things: does the VLM still flag them as abnormal, and can it describe them even though it has never seen their name?
+
 - **Result & Analysis** (sources: `unseen_report.json` of each run and `results/wave14_summary/unseen_failure_summary.md`) *(supports [F7](#f7))*:
 
   A defect type never seen in training should still be flagged as abnormal. [Table 7](#table-7) counts how many unseen defects each detector misses at a fixed false-alarm rate on normal parts.
@@ -461,6 +463,8 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 - **Conclusion**: the aligned VLM flags unseen structural defects as reliably as the DINOv2 probe and describes them better than retrieval, but its threshold is less well calibrated on normal parts.
 
 ### <a id="s4-2"></a><a id="u2"></a>4.2 Where does the open-set system actually break?
+
+[Section 4.1](#s4-1) shows that the VLM catches and describes unseen structural defects. This subsection looks at what it still cannot do: name an unseen defect, catch logical anomalies, and follow a defect name given in the prompt.
 
 - **Result & Analysis** *(supports [F7](#f7))*:
   - **Closed-set sibling forcing.** The novel defect name is not among the classify options, so exact naming of unseen types is 0%. The VLM maps an unseen defect onto a visually similar seen defect of the same part, e.g. `bottle/broken_small → broken_large` (73% frozen, 100% LoRA), `hazelnut/crack → cut` (72% / 89%) and `capsule/scratch → faulty_imprint` (43% / 78%). About 10% of unseen structural defects escape as `good` (9.8% frozen, 10.5% LoRA), mostly subtle deformations such as `transistor/bent_lead` (70% / 40%).
