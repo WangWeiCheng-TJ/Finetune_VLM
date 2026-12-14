@@ -422,7 +422,7 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 
   - **VLM**: one minus the probability that the VLM gives to `good` when it answers the classify question.
   - **Probe** (DINOv2 ridge probe): the probe's score for the most likely seen defect of the same object, minus its score for `good`. The LM is not used.
-  - **kNN** (patch-level): the largest distance between any patch of the image and its nearest patch among the normal training images of the same object. Neither defect labels nor the LM are used.
+  - **kNN** (patch-level): every patch of the image and of the normal training images of the same object is encoded by the run's frozen DINOv2. Each image patch is matched to its nearest normal patch by Euclidean distance in this DINOv2 feature space, and the image score is the largest of these distances. Neither defect labels nor the LM are used.
   - **Cascades** (VLM or kNN, VLM or probe): an image is flagged when either of the two detectors flags it.
 
   Each threshold is set so that 10% of the validation normal images are flagged, and is then applied once to the test set.
