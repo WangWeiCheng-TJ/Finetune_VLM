@@ -365,7 +365,7 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 
 #### <a id="s3-6"></a>3.2.3 Token budget and grid-preserving projector
 
-[Section 3.1](#s3-1) left open whether 64 tokens limit localization. [Table 6](#table-6) varies the number of queries and replaces cross-attention with a grid-preserving pixel-shuffle projector, and lists only the localization metrics, with native + LoRA as reference. The full table is [Table F2](#table-f2).
+[Section 3.1](#s3-1) left open whether 64 tokens limit localization. [Table 6](#table-6) varies the number of queries and replaces cross-attention with a grid-preserving pixel-shuffle projector.
 
   | projector | visual tokens | MCQ Localization | caption location recall |
   |---|---|---|---|
@@ -375,11 +375,10 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
   | cross-attention, 12×12 (`q144`) | 144 | 0.868 | 0.595 |
   | 2×2 pixel-shuffle + MLP | 64 | 0.788 | 0.581 |
 
-  <a id="table-6"></a>**Table 6.** Localization against token budget and projector form (DINOv2 rows: two-stage + LoRA, VL-3B, 224px, 5 epochs).
+  <a id="table-6"></a>**Table 6.** Localization against token budget and projector form (DINOv2 rows: two-stage + LoRA, VL-3B, 224px, 5 epochs). Only the localization metrics are listed, with native + LoRA as reference; the full table is [Table F2](#table-f2).
 
 - **Result & Analysis** *(supports [F11](#f11))*:
-  - **Token count does not limit localization.** Across 36, 64 and 144 queries, MCQ Localization varies by less than 2% (sd 0.007) and stays 6\~7% below native + LoRA. More queries do not raise caption location recall either. Keeping the patch grid with pixel-shuffle lowers MCQ Localization by 8% against `q64`. The gap is therefore not caused by compression, which points back to the LM reading positions ([Section 3.1](#s3-1), [O24](#o24)).
-  - **The other metrics barely move, except identification.** For the three cross-attention runs, Det. bal. acc, MCQ Classification, swap ΔNLL and val NLL stay within a narrow range (sd 0.015, 0.023, 0.065 and 0.019; [Table F2](#table-f2)). `type acc` is the exception: 36 queries raise it by 9% over 64 queries (p = 0.035) while cutting visual tokens by another 44%, and the deterministic pixel-shuffle lowers it by 23%, so flexible cross-attention pooling keeps subtle defects far better than rigid 2×2 patch concatenation<sup>[[14]](#fn-14)</sup>.
+  - **Token count does not limit localization.** Across 36, 64 and 144 queries, MCQ Localization varies by less than 2% (sd 0.007) and stays 6\~7% below native + LoRA. More queries do not raise caption location recall either. Keeping the patch grid with pixel-shuffle lowers MCQ Localization by 8% against `q64`. The gap is therefore not caused by compression, which points back to the LM reading positions ([Section 3.1](#s3-1), [O24](#o24)). The other metrics stay close across query counts, except `type acc`, where 36 queries score 9% above 64 (p = 0.035)<sup>[[14]](#fn-14)</sup>.
 
 <a id="fn-14"></a>
 <details>
