@@ -413,14 +413,14 @@ Across the 11 VL-3B 5-epoch stitch runs, `swap ΔNLL` correlates strongly with b
 
 In real production lines, new defect modes appear after deployment without labelled examples. To stress-test open-set generalisation, we hold out **14 structural defect types** (seed-0 draw; protocol in `docs/wave6_unseen_protocol.md`) from training and validation, evaluating on 83 normal, 174 seen-defect and 256 unseen-defect test images. A second split holds out all **6 logical anomaly types** (85 unseen test images, such as misplaced components or swapped cables).
 
-The VLM learns its notion of "defective" only from seen defect classes, so it may call an unseen defect `good`. To see whether that happens, and whether a signal outside the LM catches what the VLM misses, we compared five anomaly detectors: the VLM itself, a DINOv2 linear probe that bypasses the LM, a patch-level nearest-neighbour (kNN) detector that needs no defect labels at all, and two cascades that flag an image when either of their parts does (VLM or kNN, VLM or probe)<sup>[[15]](#fn-15)</sup>. All results are reported using the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`), retrained from scratch for each hold-out with the held-out types removed from training and validation: frozen LM and + LoRA on the structural hold-out, + LoRA on the logical hold-out, and a 3-shot reference run that adds three labelled images per held-out type.
+The stitched VLM learns its notion of "defective" only from seen defect classes, so it may call an unseen defect `good`. To see whether that happens, and whether a signal outside the LM catches what the VLM misses, we compared five anomaly detectors on the same frozen DINOv2 embeddings: the DINOv2-stitched VLM, a linear probe on the pooled DINOv2 features that bypasses the LM, a patch-level nearest-neighbour (kNN) detector on the DINOv2 patches that needs no defect labels at all, and two cascades that flag an image when either of their parts does (stitched VLM or kNN, stitched VLM or probe)<sup>[[15]](#fn-15)</sup>. All results are reported using the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`), retrained from scratch for each hold-out with the held-out types removed from training and validation: frozen LM and + LoRA on the structural hold-out, + LoRA on the logical hold-out, and a 3-shot reference run that adds three labelled images per held-out type.
 
 <a id="fn-15"></a>
 <details>
   <summary>[15]</summary>
   How each detector scores an image (`src/engine/unseen_eval.py`):
 
-  - **VLM**: one minus the probability that the VLM gives to `good` when it answers the classify question.
+  - **Stitched VLM**: one minus the probability that the VLM gives to `good` when it answers the classify question.
   - **Probe** (DINOv2 ridge probe): the probe's score for the most likely seen defect of the same object, minus its score for `good`. The LM is not used.
   - **kNN** (patch-level): every patch of the image and of the normal training images of the same object is encoded by the run's frozen DINOv2. Each image patch is matched to its nearest normal patch by Euclidean distance in this DINOv2 feature space, and the image score is the largest of these distances. Neither defect labels nor the LM are used.
   - **Cascades** (VLM or kNN, VLM or probe): an image is flagged when either of the two detectors flags it.
@@ -430,7 +430,7 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 
 ### <a id="s4-1"></a><a id="u1"></a>4.1 Detecting unseen defects
 
-A defect type never seen in training should still be flagged as abnormal.
+A defect type never seen in training should still be flagged as abnormal. This subsection asks whether the DINOv2 embeddings can detect unseen defects, whichever way they are read out.
 
 - **Experiment**: every detector scores each test image. Its threshold is set on the validation normal images only, so that 10% of them are flagged, and is then applied once to the test set. An unseen defect counts as missed when its score stays at or below the threshold. We report the misses, the false-alarm rate on normal test images at the same threshold, and the threshold-free AUROC between normal and defective test images. Detectors are compared on the same unseen defects with paired exact McNemar tests.
 - **Result & Analysis** (sources: `unseen_report.json` of each run and `results/wave14_summary/unseen_failure_summary.md`) *(supports [F7](#f7))*:
@@ -444,7 +444,7 @@ A defect type never seen in training should still be flagged as abnormal.
   | **VL-3B (5ep)** logical + LoRA | 17 / 85 (20.0%) (0.14) | **8 / 85 (9.4%)** (0.10) | 18 / 85 (21.2%) (0.11) | 5 / 85 / 0.20 | 0.886 | **0.965** |
   | **VL-3B (5ep)** ref: 3-shot + LoRA | 6 / 214 (2.8%) (0.11) | **1 / 214 (0.5%)** (0.07) | 26 / 214 (12.1%) (0.11) | 0 / 214 / 0.16 | 0.985 | **0.992** |
 
-  <a id="table-7"></a>**Table 7.** Catching unseen defects at the 10% validation-FPR threshold, plus threshold-free AUROC against normal test images (`n = 83`).
+  <a id="table-7"></a>**Table 7.** Catching unseen defects at the 10% validation-FPR threshold (VLM = DINOv2-stitched VLM; all detectors in a row share the run's frozen DINOv2), plus threshold-free AUROC against normal test images (`n = 83`).
 
   - **The VLM catches unseen structural defects as well as the DINOv2 probe.** On the 256 unseen structural defects, the frozen-LM and LoRA VL-3B runs are statistically tied with each other (p = 0.42) and with the ridge probe (p = 0.80 and 0.81), and miss 66% and 52% fewer defects than unsupervised patch kNN (p = 0.0019 and 0.028). The probe is better calibrated, though: at the same validation threshold, the VLM's false-alarm rate on normal test images is 5.5\~8× the probe's<sup>[[16]](#fn-16)</sup>.
   - **Logical anomalies are the real detection blind spot.** With the 6 logical anomaly classes held out, `VL-3B + LoRA` misses 2.1× as many as the ridge probe (p = 0.035) and calls 36.5% of them `good`; `cable/cable_swap` (12 / 12) and `transistor/misplaced` (9 / 10) are almost always called `good`, and non-center direction F1 drops to 0.14<sup>[[16]](#fn-16)</sup>. Locally valid textures in an invalid global layout defeat both local patch kNN and the aligned VLM.
@@ -452,6 +452,8 @@ A defect type never seen in training should still be flagged as abnormal.
 - **Conclusion**: the aligned VLM flags unseen structural defects as reliably as the DINOv2 probe, though its threshold is less well calibrated on normal parts. Logical anomalies are its blind spot: it misses twice as many as the probe.
 
 ### <a id="s4-2"></a><a id="u2"></a>4.2 Identifying unseen defects
+
+Flagging an unseen defect is not enough for inspection. This subsection asks whether the stitched VLM can also identify it: name it, describe it, and follow a defect name given in the prompt.
 
 - **Experiment**: three readouts on the same hold-out runs.
   - **Naming**: the classify question lists only the seen labels of the object plus `good`, so an unseen defect cannot be named exactly. We record which seen label it receives.
