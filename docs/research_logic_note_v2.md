@@ -428,7 +428,7 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
   Each threshold is set so that 10% of the validation normal images are flagged, and is then applied once to the test set.
 </details>
 
-### <a id="s4-1"></a><a id="u1"></a>4.1 U1. Does the aligned VLM transfer to unseen defect types?
+### <a id="s4-1"></a><a id="u1"></a>4.1 Does the aligned VLM transfer to unseen defect types?
 
 - **Result & Analysis** (sources: `unseen_report.json` of each run and `results/wave14_summary/unseen_failure_summary.md`) *(supports [F7](#f7))*:
 
@@ -460,7 +460,7 @@ The VLM learns its notion of "defective" only from seen defect classes, so it ma
 
 - **Conclusion**: the aligned VLM flags unseen structural defects as reliably as the DINOv2 probe and describes them better than retrieval, but its threshold is less well calibrated on normal parts.
 
-### <a id="s4-2"></a><a id="u2"></a>4.2 U2. Where does the open-set system actually break?
+### <a id="s4-2"></a><a id="u2"></a>4.2 Where does the open-set system actually break?
 
 - **Result & Analysis** *(supports [F7](#f7))*:
   - **Closed-set sibling forcing.** The novel defect name is not among the classify options, so exact naming of unseen types is 0%. The VLM maps an unseen defect onto a visually similar seen defect of the same part, e.g. `bottle/broken_small → broken_large` (73% frozen, 100% LoRA), `hazelnut/crack → cut` (72% / 89%) and `capsule/scratch → faulty_imprint` (43% / 78%). About 10% of unseen structural defects escape as `good` (9.8% frozen, 10.5% LoRA), mostly subtle deformations such as `transistor/bent_lead` (70% / 40%).
