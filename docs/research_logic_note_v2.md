@@ -28,7 +28,7 @@ We conduct our experiments on an industrial defect detection dataset (the DS-MVT
 
 **Experimental generations.**
 - **Main setup (Waves 13–14)**: all primary comparisons in Sections 2–4 share the Qwen2.5-VL-3B language model, 5 training epochs, L4 GPUs and `bf16` precision (code commits `8f4e2e2` for native zero-shot, `3078560` for Wave 13 runs and `8a74a1a` / `caf84f9` for Wave 14 runs and spatial probes; evaluation logic is identical across these commits and verified by manifest SHA256 checks).
-- **Development setup (Waves 3–7)**: the two-stage stitching recipe was initially developed using a text-only Qwen2.5-1.5B-Instruct LM trained for 2 epochs across mixed GPUs. These runs are archived in [Appendix D](#appendix-d) (and contrasted in [Section 4](#s4) and [Appendix E](#appendix-e)) where they illustrate how early 2-epoch instabilities differed from the converged 5-epoch VL-3B behaviour.
+- **Separate setting, pure vision + pure LLM**: pairing DINOv2 with the text-only `Qwen2.5-1.5B-Instruct` LM is a different setting from the VL-3B story told here. Its runs (2-epoch development runs and one 5-epoch run) are kept in [Appendices C–E](#appendix-c) and treated as a future direction ([Section 5](#s5)).
 - ⏳ marks an offline diagnostic metric pending GPU execution ([O11](#o11)); no conclusions depend on unfilled cells.
 
 ---
@@ -220,7 +220,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 <a id="fn-10"></a>
 <details>
   <summary>[10]</summary>
-  Why the MLP is only the naive baseline: it maps each DINOv2 patch to one LM token on its own, so it neither pools nor compresses, and the token count grows with resolution (1,369 tokens at 518px). It works on the VL-3B decoder, whose input layer was pretrained on MLP-merged ViT patch tokens, but fails on the text-only Qwen2.5-1.5B LM. Even on VL-3B, a one-stage MLP trails the two-stage cross-attention resampler on `type acc` (p = 0.011) while sending 4× as many tokens ([Section 3.2.3](#s3-6)). A two-stage MLP has not been run yet ([O21](#o21)), so the comparison does not yet separate the projector from the Stage 1 alignment.
+  Why the MLP is only the naive baseline: it maps each DINOv2 patch to one LM token on its own, so it neither pools nor compresses, and the token count grows with resolution (1,369 tokens at 518px). It works on the VL-3B decoder, whose input layer was pretrained on MLP-merged ViT patch tokens. Even on VL-3B, a one-stage MLP trails the two-stage cross-attention resampler on `type acc` (p = 0.011) while sending 4× as many tokens ([Section 3.2.3](#s3-6)). A two-stage MLP has not been run yet ([O21](#o21)), so the comparison does not yet separate the projector from the Stage 1 alignment.
 </details>
 
 ![Figure 5](figures/Framework_Dino.png)
@@ -228,7 +228,7 @@ Section 2 locates most of the identification gap in the native visual tokens: a 
 <a id="figure-5"></a>**Figure 5.** Two-stage stitching on a frozen DINOv2 front-end. (a) Stage 1 trains only the cross-attention resampler, aligning its mean-pooled output with the mean LM word embedding of the reference caption through InfoNCE; the 86-way CE head is optional ([Section 3.2.2](#s3-2)). (b) Stage 2 trains the resampler, and optionally the LM LoRA, with the answer NLL, keeping the Stage 1 losses as 0.1× anchors.
 
 **Two-stage alignment recipe**:
-- **Why single-stage LM training fails on cross-attention**: trained end-to-end with next-token LM loss alone, the cross-attention resampler suffers severe token collapse, mapping distinct images to nearly collinear representations (cross-image cosine 0.882 on VL-3B, [Table 4](#table-4); 0.948 on 1.5B, [Table D1](#table-d1)).
+- **Why single-stage LM training fails on cross-attention**: trained end-to-end with next-token LM loss alone, the cross-attention resampler suffers severe token collapse, mapping distinct images to nearly collinear representations (cross-image cosine 0.882, [Table 4](#table-4)).
 - **Stage 1 (projector pre-alignment, 10 epochs, no LM forward pass)**: align the mean-pooled projected visual tokens to the mean frozen LM word embedding of the reference training caption via symmetric InfoNCE (weight 1.0), optionally paired with an 86-way cross-entropy auxiliary linear head on `category/defect` (weight 1.0, discarded after Stage 1).
 - **Stage 2 (generative training, 5 epochs)**: standard teacher-forced LM answer NLL, retaining `0.1 × InfoNCE` and `0.1 × frozen Stage 1 CE head` as regularisation anchors (projector lr `5e-4`, optional LM LoRA lr `1e-4`). Among the projector and training combinations evaluated, two-stage cross-attention achieves the highest defect identification accuracy and transfers without modification to both the VLM's LM and a text-only LM ([Section 3.2.3](#s3-6), [Appendix E](#appendix-e)).
 
@@ -338,9 +338,9 @@ To see which part of the recipe is needed, [Table 4](#table-4) builds it up one 
   <a id="table-4"></a>**Table 4.** Projector and alignment build-up on the VL-3B LM (224px).
 
 - **Result & Analysis** *(supports [F4](#f4), [F6](#f6))*:
-  - **Plain MLP depends on VLM pretraining; cross-attention requires Stage 1 alignment.** On the VL-3B decoder, whose input layer was pretrained to consume MLP-merged ViT patch tokens, a one-stage 2-layer MLP projector already works, but its `type acc` is 11% below the two-stage frozen-LM cross-attention projector (p = 0.011) while it sends 4× as many tokens<sup>[[14]](#fn-14)</sup>. The MLP relies on that pretraining: on a text-only LM it fails ([Appendix E](#appendix-e)).
+  - **A plain MLP works, but trails two-stage cross-attention.** On the VL-3B decoder, whose input layer was pretrained to consume MLP-merged ViT patch tokens, a one-stage 2-layer MLP projector already works, but its `type acc` is 11% below the two-stage frozen-LM cross-attention projector (p = 0.011) while it sends 4× as many tokens<sup>[[14]](#fn-14)</sup>.
   - **One-stage cross-attention collapses.** Trained with the LM loss alone, the resampler maps different images to nearly the same tokens: cross-image cosine is 67% higher than with Stage 1. Adding Stage 1 alignment raises `type acc` by 138% with the LM frozen<sup>[[14]](#fn-14)</sup>.
-  - **Before alignment, LM LoRA actively blinds the model.** On the one-stage unaligned cross-attention projector, adding LM LoRA leaves validation NLL unchanged (−0.2%) while swap ΔNLL drops by 98% and `type acc` by 64%, to 33% below the random baseline ([Table 4](#table-4)). The same pathology occurred on the 1.5B development LM (swap ΔNLL −98%, `type acc` −52%; [Table D2](#table-d2))<sup>[[14]](#fn-14)</sup>. When visual tokens are initially unaligned, LoRA gives the LM enough capacity to minimise NLL via text priors alone, starving the projector of gradients. Lower validation NLL is therefore not evidence of better visual grounding.
+  - **Before alignment, LM LoRA actively blinds the model.** On the one-stage unaligned cross-attention projector, adding LM LoRA leaves validation NLL unchanged (−0.2%) while swap ΔNLL drops by 98% and `type acc` by 64%, to 33% below the random baseline ([Table 4](#table-4)).<sup>[[14]](#fn-14)</sup> When visual tokens are initially unaligned, LoRA gives the LM enough capacity to minimise NLL via text priors alone, starving the projector of gradients. Lower validation NLL is therefore not evidence of better visual grounding.
 
 #### <a id="s3-2"></a>3.2.2 Stage 1 objective: contrastive text alignment vs. class-label supervision
 
@@ -387,7 +387,7 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 
   - One-stage MLP vs. two-stage frozen-LM cross-attention: `type acc` 0.653 vs. 0.737 (discordant 14 / 32, p = 0.011); vs. two-stage + LoRA 0.695 (p = 0.25); 256 vs. 64 tokens; MLP swap ΔNLL 1.082.
   - One-stage vs. two-stage cross-attention, frozen LM: cross-image cosine 0.882 vs. 0.527; `type acc` 0.310 vs. 0.737.
-  - One-stage cross-attention, frozen LM → + LoRA: val NLL 0.625 → 0.624; swap ΔNLL 0.458 → 0.007; `type acc` 0.310 → 0.113 (random baseline 0.169). 1.5B development LM: swap ΔNLL 0.382 → 0.008; `type acc` 0.254 → 0.122.
+  - One-stage cross-attention, frozen LM → + LoRA: val NLL 0.625 → 0.624; swap ΔNLL 0.458 → 0.007; `type acc` 0.310 → 0.113 (random baseline 0.169).
   - InfoNCE-only vs. full Stage 1: `type acc` 0.690 vs. 0.695 (discordant 20 / 21); MCQ Classification 0.949 vs. 0.949; Binary accuracy 0.970 vs. 0.940 (discordant 10 / 1); val NLL 0.424 vs. 0.476.
   - CE-only vs. full Stage 1: `type acc` 0.615 vs. 0.695 (discordant 21 / 38); MCQ Localization 0.778 vs. 0.854; cross-image cosine 0.422 vs. 0.134; swap ΔNLL 0.718 vs. 1.362; val NLL 0.946 at epoch 1 → 1.269 at epoch 2.
   - `q36` vs. `q64`: `type acc` 0.756 vs. 0.695 (discordant 23 / 10); vs. 224px frozen LM 0.737; vs. 518px 0.770. Pixel-shuffle + MLP: 0.535.
@@ -413,9 +413,15 @@ Across the 11 VL-3B 5-epoch stitch runs, `swap ΔNLL` correlates strongly with b
 
 In real production lines, new defect modes appear after deployment without labelled examples. To stress-test open-set generalisation, we hold out **14 structural defect types** (seed-0 draw; protocol in `docs/wave6_unseen_protocol.md`) from training and validation, evaluating on 83 normal, 174 seen-defect and 256 unseen-defect test images. A second split holds out all **6 logical anomaly types** (85 unseen test images, such as misplaced components or swapped cables).
 
-All primary conclusions below are based on the **Wave 14 main setup** (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`); the earlier 2-epoch `Qwen2.5-1.5B` development rows are retained in the tables to document which early failure modes were artefacts of under-trained 1.5B models.
+All results below use the main setup (518px DINOv2 + two-stage cross-attention + Qwen2.5-VL-3B LM, 5 epochs, L4 / `bf16`). The 2-epoch `Qwen2.5-1.5B` runs on the same hold-outs are in [Appendix D](#appendix-d).
 
-**Anomaly detectors compared**<sup>[N4](#n4)</sup> (thresholds calibrated at 10% FPR on validation normal images): **A** VLM (`1 − p(good)` from classify log-probs); **B** DINOv2 ridge-probe margin (no LM); **C** patch-level kNN distance to normal training images (no defect labels, no LM); **D** cascade `A OR C`; **E** cascade `A OR B`.
+**Anomaly detectors compared**<sup>[[15]](#fn-15)</sup> (thresholds calibrated at 10% FPR on validation normal images): **A** VLM (`1 − p(good)` from classify log-probs); **B** DINOv2 ridge-probe margin (no LM); **C** patch-level kNN distance to normal training images (no defect labels, no LM); **D** cascade `A OR C`; **E** cascade `A OR B`.
+
+<a id="fn-15"></a>
+<details>
+  <summary>[15]</summary>
+  Per-image anomaly scores: **A** = $1 - p(\text{good})$ from VLM classify log-probs; **B** = DINOv2 ridge-probe anomaly margin; **C** = maximum patch distance to normal training patches (kNN); **D** = `A OR C`; **E** = `A OR B` (`src/engine/unseen_eval.py`). Thresholds are calibrated on validation normals at 10% FPR and applied once to test.
+</details>
 
 ### <a id="s4-1"></a><a id="u1"></a>4.1 U1. Does the aligned VLM transfer to unseen defect types?
 
@@ -429,14 +435,10 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
   | **VL-3B (5ep)** + LoRA | 14 / 256 (5.5%) (0.19) | **12 / 256 (4.7%)** (0.02) | 29 / 256 (11.3%) (0.11) | 4 / 256 / 0.22 | 0.965 | **0.986** |
   | **VL-3B (5ep)** logical + LoRA | 17 / 85 (20.0%) (0.14) | **8 / 85 (9.4%)** (0.10) | 18 / 85 (21.2%) (0.11) | 5 / 85 / 0.20 | 0.886 | **0.965** |
   | **VL-3B (5ep)** ref: 3-shot + LoRA | 6 / 214 (2.8%) (0.11) | **1 / 214 (0.5%)** (0.07) | 26 / 214 (12.1%) (0.11) | 0 / 214 / 0.16 | 0.985 | **0.992** |
-  | *dev (1.5B, 2ep)* frozen LM | 13 / 256 (5.1%) (0.10) | 9 / 256 (3.5%) (0.05) | 28 / 256 (10.9%) (0.10) | 2 / 256 / 0.13 | 0.962 | 0.988 |
-  | *dev (1.5B, 2ep)* + LoRA | 74 / 256 (28.9%) (0.14) | 9 / 256 (3.5%) (0.05) | 28 / 256 (10.9%) (0.10) | 5 / 256 / 0.18 | 0.875 | 0.988 |
-  | *dev (1.5B, 2ep)* logical + LoRA | 23 / 85 (27.1%) (0.13) | 6 / 85 (7.1%) (0.10) | 18 / 85 (21.2%) (0.10) | 3 / 85 / 0.19 | 0.839 | 0.966 |
-  | *dev (1.5B, 2ep)* ref: 3-shot + LoRA | 2 / 214 (0.9%) (0.17) | 1 / 214 (0.5%) (0.10) | 25 / 214 (11.7%) (0.10) | 0 / 214 / 0.23 | 0.991 | 0.994 |
 
   <a id="table-7"></a>**Table 7.** Catching unseen defects at the 10% validation-FPR threshold, plus threshold-free AUROC against normal test images (`n = 83`).
 
-  - **The VLM catches unseen structural defects as well as the DINOv2 probe.** On the 256 unseen structural defects, the frozen-LM and LoRA VL-3B runs are statistically tied with each other (p = 0.42) and with the ridge probe (p = 0.80 and 0.81), and miss 66% and 52% fewer defects than unsupervised patch kNN (p = 0.0019 and 0.028). The LoRA miss-rate jump seen in the 2-epoch 1.5B development runs does not occur here. The probe is better calibrated, though: at the same validation threshold, the VLM's false-alarm rate on normal test images is 5.5\~8× the probe's<sup>[[15]](#fn-15)</sup>.
+  - **The VLM catches unseen structural defects as well as the DINOv2 probe.** On the 256 unseen structural defects, the frozen-LM and LoRA VL-3B runs are statistically tied with each other (p = 0.42) and with the ridge probe (p = 0.80 and 0.81), and miss 66% and 52% fewer defects than unsupervised patch kNN (p = 0.0019 and 0.028). The probe is better calibrated, though: at the same validation threshold, the VLM's false-alarm rate on normal test images is 5.5\~8× the probe's<sup>[[16]](#fn-16)</sup>.
 
   Catching an unseen defect is only half the job. [Table 8](#table-8) checks whether the VLM also describes it better than copying the nearest training caption.
 
@@ -446,12 +448,10 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
   | **VL-3B (5ep)** + LoRA | **0.60** / 0.41 | **0.71** / 0.64 | 0.33 / 0.25 / 0.35 | **0.39** / 0.29 / 0.30 |
   | **VL-3B (5ep)** logical + LoRA | **0.53** / 0.46 | **0.72** / 0.64 | 0.13 / 0.10 / 0.32 | 0.14 / 0.13 / 0.14 |
   | **VL-3B (5ep)** ref: 3-shot + LoRA | **0.84** / 0.72 | **0.88** / 0.82 | 0.30 / 0.27 / 0.35 | **0.37** / 0.32 / 0.30 |
-  | *dev (1.5B, 2ep)* frozen LM | 0.21 / 0.41 | 0.43 / 0.64 | 0.17 / 0.25 / 0.35 | – |
-  | *dev (1.5B, 2ep)* + LoRA | 0.43 / 0.41 | 0.51 / 0.64 | 0.20 / 0.24 / 0.35 | – |
 
   <a id="table-8"></a>**Table 8.** Describing unseen defects caught by cascade D: VLM generated caption vs. copying the nearest training caption (kNN)<sup>[N5](#n5)</sup>. `non-center 4-dir F1` excludes `center` so a constant `"center"` guess scores 0.00; *best const* is the highest possible score of any fixed image-blind direction set on the same images (`0.35` for 5-dir by predicting all directions; `0.30` for non-center; `0.32 / 0.14` on logical).
 
-  - **Local visual descriptions transfer across defect classes.** On unseen structural defects, `VL-3B + LoRA` beats nearest-neighbour caption retrieval by 46% in morphology recall, 11% in morphology precision and 37% in non-center direction F1, and its direction F1 is 32% above the best image-blind constant answer<sup>[[15]](#fn-15)</sup>. Cracks, scratches and stains recur across objects, so the aligned LM describes what an unseen structural anomaly looks like and roughly where it sits, even without its class name.
+  - **Local visual descriptions transfer across defect classes.** On unseen structural defects, `VL-3B + LoRA` beats nearest-neighbour caption retrieval by 46% in morphology recall, 11% in morphology precision and 37% in non-center direction F1, and its direction F1 is 32% above the best image-blind constant answer<sup>[[16]](#fn-16)</sup>. Cracks, scratches and stains recur across objects, so the aligned LM describes what an unseen structural anomaly looks like and roughly where it sits, even without its class name.
 
 - **Conclusion**: the aligned VLM flags unseen structural defects as reliably as the DINOv2 probe and describes them better than retrieval, but its threshold is less well calibrated on normal parts.
 
@@ -459,7 +459,7 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
 - **Result & Analysis** *(supports [F7](#f7))*:
   - **Closed-set sibling forcing.** The novel defect name is not among the classify options, so exact naming of unseen types is 0%. The VLM maps an unseen defect onto a visually similar seen defect of the same part, e.g. `bottle/broken_small → broken_large` (73% frozen, 100% LoRA), `hazelnut/crack → cut` (72% / 89%) and `capsule/scratch → faulty_imprint` (43% / 78%). About 10% of unseen structural defects escape as `good` (9.8% frozen, 10.5% LoRA), mostly subtle deformations such as `transistor/bent_lead` (70% / 40%).
-  - **Logical anomalies are the real detection blind spot.** With the 6 logical anomaly classes held out, `VL-3B + LoRA` misses 2.1× as many as the ridge probe (p = 0.035) and calls 36.5% of them `good`; `cable/cable_swap` (12 / 12) and `transistor/misplaced` (9 / 10) are almost always called `good`, and non-center direction F1 drops to 0.14<sup>[[15]](#fn-15)</sup>. Locally valid textures in an invalid global layout defeat both local patch kNN and the aligned VLM.
+  - **Logical anomalies are the real detection blind spot.** With the 6 logical anomaly classes held out, `VL-3B + LoRA` misses 2.1× as many as the ridge probe (p = 0.035) and calls 36.5% of them `good`; `cable/cable_swap` (12 / 12) and `transistor/misplaced` (9 / 10) are almost always called `good`, and non-center direction F1 drops to 0.14<sup>[[16]](#fn-16)</sup>. Locally valid textures in an invalid global layout defeat both local patch kNN and the aligned VLM.
 
   Naming the new defect in the prompt (*"Does this image show the defect C?"*) is the cheapest fix. To test it, [Table 9](#table-9) asks about each of 13 held-out structural types (`pill/combined` excluded: only 2 normal training images; 39 episodes, `results/w14l4_final_evals/promptable_oneshot_vl3b.json`) and also shows the model seen defects of the same part as hard negatives.
 
@@ -472,7 +472,7 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
   <a id="table-9"></a>**Table 9.** Prompted and one-shot verification of a named unseen defect type $C$ (thresholds calibrated at 10% validation-normal FPR, pooled; *wrong-cond. flip* = share of originally positive answers that flip to No when $C$ is replaced by a wrong defect name).
 
-  - **The fine-tuned VLM ignores the condition name.** `stitch VL-3B + LoRA` separates defects from normal parts well, but **fires on 87.4% of seen hard-negative defects of the same object**. Fine-tuning turns the Yes / No query into a generic anomaly detector that answers *"Yes"* whenever any defect is visible. One positive and one normal reference image for native VL-3B, or a training-free DINOv2 prototype, lower the hard-negative false-alarm rate by 65% and 47%, though telling sibling defects apart stays noisy (AUROC 0.68\~0.70)<sup>[[15]](#fn-15)</sup>.
+  - **The fine-tuned VLM ignores the condition name.** `stitch VL-3B + LoRA` separates defects from normal parts well, but **fires on 87.4% of seen hard-negative defects of the same object**. Fine-tuning turns the Yes / No query into a generic anomaly detector that answers *"Yes"* whenever any defect is visible. One positive and one normal reference image for native VL-3B, or a training-free DINOv2 prototype, lower the hard-negative false-alarm rate by 65% and 47%, though telling sibling defects apart stays noisy (AUROC 0.68\~0.70)<sup>[[16]](#fn-16)</sup>.
 
 - **Conclusion**: the open-set system breaks in three places. It cannot name an unseen defect, it misses logical anomalies, and a fine-tuned Yes / No query does not read the defect name it is given.
 
@@ -481,8 +481,8 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 Because no single component solves open-set naming and logical anomalies, deployment needs layered safeguards.
 
 - **Result & Analysis**:
-  - **Vision-aided anomaly cascade (`E = A OR B`).** Adding the DINOv2 ridge probe to the VLM cuts misses by about 70% on both unseen structural and unseen logical defects, at a higher false-alarm rate on normal parts ([Table 7](#table-7))<sup>[[15]](#fn-15)</sup>. Where the normal false-alarm rate must stay low, the probe alone (`B`) is the better primary gate.
-  - **3-shot onboarding (retraining with 3 labelled images per new type).** Three examples per held-out class ([Table 7](#table-7), `ref: 3-shot + LoRA`) keep VLM misses on the remaining 214 test defects at 2.8% and lift exact naming of the new types from 0% to 43.5%<sup>[[15]](#fn-15)</sup>. This is lightweight retraining rather than open-set recognition, but 3 images per defect mode are cheap once an anomaly gate flags a new cluster.
+  - **Vision-aided anomaly cascade (`E = A OR B`).** Adding the DINOv2 ridge probe to the VLM cuts misses by about 70% on both unseen structural and unseen logical defects, at a higher false-alarm rate on normal parts ([Table 7](#table-7))<sup>[[16]](#fn-16)</sup>. Where the normal false-alarm rate must stay low, the probe alone (`B`) is the better primary gate.
+  - **3-shot onboarding (retraining with 3 labelled images per new type).** Three examples per held-out class ([Table 7](#table-7), `ref: 3-shot + LoRA`) keep VLM misses on the remaining 214 test defects at 2.8% and lift exact naming of the new types from 0% to 43.5%<sup>[[16]](#fn-16)</sup>. This is lightweight retraining rather than open-set recognition, but 3 images per defect mode are cheap once an anomaly gate flags a new cluster.
   - **Visual-grounded Case-RAG refusal gate** ([case_rag.py](../src/engine/case_rag.py), [eval_case_rag_suite.py](../scripts/eval_case_rag_suite.py)). The VLM's caption keywords are matched against historical cases (proxied leave-one-out on the eval split); the `visual-grounded` mode also refuses and routes to manual review whenever the in-run DINOv2 probe disagrees with the VLM's class.
 
   The VLM cannot name an unseen defect, so a wrong label should be refused rather than trusted. [Table 10](#table-10) measures how often each gate does so.
@@ -500,16 +500,16 @@ Because no single component solves open-set naming and logical anomalies, deploy
 
   <a id="table-10"></a>**Table 10.** Case-RAG refusal performance on images flagged defective by the VLM (`results/wave14_case_rag_suite/case_rag_suite.md`, VL-3B 5-epoch runs; counts `k/n` in parentheses). *Unseen held-out refusal* is the share of flagged unseen defects safely routed to manual review rather than matched to a seen sibling's historical case (lower-bound estimate under `eval_loo`).
 
-  - **A text-only gate trusts the VLM's own hallucination.** It refuses almost none of the VLM's wrong labels, because the caption agrees with the wrong label: 96.9% of flagged unseen structural defects retrieve a historical case from the wrong seen sibling. The DINOv2 cross-check refuses 59.8% of flagged unseen structural defects and every normal false positive, at the cost of passing 13\~16% fewer correct predictions automatically<sup>[[15]](#fn-15)</sup>.
+  - **A text-only gate trusts the VLM's own hallucination.** It refuses almost none of the VLM's wrong labels, because the caption agrees with the wrong label: 96.9% of flagged unseen structural defects retrieve a historical case from the wrong seen sibling. The DINOv2 cross-check refuses 59.8% of flagged unseen structural defects and every normal false positive, at the cost of passing 13\~16% fewer correct predictions automatically<sup>[[16]](#fn-16)</sup>.
 
 - **Conclusion**: no single safeguard is enough. The probe cascade covers missed detections, a few labelled images fix naming, and an independent visual check catches labels that the caption alone would confirm.
 
-<a id="fn-15"></a>
+<a id="fn-16"></a>
 <details>
-  <summary>[15]</summary>
+  <summary>[16]</summary>
   Relative values are (A − B) / B, with B the reference named in the text.
 
-  - Unseen structural misses: VL-3B frozen 10 / 256, + LoRA 14 / 256 (discordant 9 / 5), ridge probe 12 / 256, patch kNN 29 / 256. Test false-alarm rate on normal images: VLM 0.133 / 0.193 vs. probe 0.024; AUROC 0.971 / 0.965 vs. 0.986. 1.5B 2-epoch development: 5.1% → 28.9% with LoRA.
+  - Unseen structural misses: VL-3B frozen 10 / 256, + LoRA 14 / 256 (discordant 9 / 5), ridge probe 12 / 256, patch kNN 29 / 256. Test false-alarm rate on normal images: VLM 0.133 / 0.193 vs. probe 0.024; AUROC 0.971 / 0.965 vs. 0.986.
   - Descriptions of unseen structural defects (`VL-3B + LoRA` vs. kNN): morphology recall 0.60 vs. 0.41; precision 0.71 vs. 0.64; non-center 4-dir F1 0.392 vs. 0.287, best image-blind constant 0.297.
   - Logical hold-out: VLM misses 17 / 85 (20.0%) vs. probe 8 / 85 (9.4%, discordant 3 / 12).
   - Hard-negative false-alarm rate: stitch 0.874; native one-shot 0.310; DINOv2 prototype 0.463.
@@ -520,9 +520,9 @@ Because no single component solves open-set naming and logical anomalies, deploy
 
 ## <a id="s5"></a>5. Next Direction: Edge Quantization Fidelity, Domain SSL and Spatial Alignment
 
-Wave 14 rules out two earlier hypotheses: `Qwen2.5-1.5B` already matches the `3.09B` VL-3B decoder without teacher-student output distillation (no significant difference on `type acc`, p = 1.00, [Appendix E](#appendix-e); superseding [O18](#o18)), and 36 queries already outperform 64 while retaining spatial coordinates in the projected tokens ([Table F1](#table-f1)). In addition, inserting an extra linear `LM projector` between a shared visual-token space and different LMs cannot avoid re-alignment because Stage 1 InfoNCE targets each LM's specific frozen word-embedding geometry directly.
+Two earlier hypotheses no longer hold: 36 queries already outperform 64 while retaining spatial coordinates in the projected tokens ([Table F1](#table-f1)). In addition, inserting an extra linear `LM projector` between a shared visual-token space and different LMs cannot avoid re-alignment because Stage 1 InfoNCE targets each LM's specific frozen word-embedding geometry directly.
 
-Instead, the empirical bottlenecks point to four concrete steps for edge-cloud defect inspection:
+A first 5-epoch run in the separate pure vision + pure LLM setting shows no significant `type acc` difference between the text-only `Qwen2.5-1.5B` LM and the VL-3B decoder ([Appendix E](#appendix-e)), so a smaller LM is a candidate for edge deployment rather than a settled result. The empirical bottlenecks point to four concrete steps for edge-cloud defect inspection:
 
 1. **Compact edge deployment and quantization-blinding audit (`DINOv2 + q36 + Qwen2.5-1.5B`, [O16](#o16))**: combining `Qwen2.5-1.5B` with a 36-query cross-attention projector reduces whole-model weights to ~780 MiB at INT4 and total prefill compute to ~0.14× of native VL-3B (448px). Exporting the vision encoder, resampler and LM separately to Qualcomm AI Hub / Google AI Edge will measure real NPU latency and memory, while `swap ΔNLL` provides a direct check on whether INT8 / INT4 weight or activation quantization induces modality blinding. Testing `DINOv2 ViT-S/14` (~22M params) can compress the front-end further ([O15](#o15)).
 2. **Region-level spatial alignment in Stage 1**: because global mean-pooled InfoNCE fails to teach the LM spatial readout (MCQ Localization 0.858 vs. native 0.920 despite intact token coordinates in [Table F1](#table-f1)), replace global pooling in Stage 1 with spatially anchored alignment, supervising the $6\times 6$ or $8\times 8$ query grid against training-free DINOv2 patch-kNN anomaly heatmaps (`kNN peak` non-center F1 0.572) or coarse quadrant location tokens before replacing the vision backbone ([O22](#o22)).
@@ -577,7 +577,6 @@ Priority items for the next iteration are marked ⬆.
 ## <a id="notes"></a>Notes
 
 - <a id="n2"></a>**N2. `val NLL`.** Token-weighted mean reference-answer NLL on the validation split with the true image after each epoch (`src/engine/trainer.py::mean_answer_nll`), used for checkpoint selection. Comparable only across runs sharing the same LM tokenizer and decoder.
-- <a id="n4"></a>**N4. Unseen-defect detectors.** Per-image anomaly scores: **A** = $1 - p(\text{good})$ from VLM classify log-probs; **B** = DINOv2 ridge-probe anomaly margin; **C** = maximum patch distance to normal training patches (kNN); **D** = `A OR C`; **E** = `A OR B` (`src/engine/unseen_eval.py`). Thresholds are calibrated on validation normals at 10% FPR and applied once to test.
 - <a id="n5"></a>**N5. Unseen defect morphology and direction metrics.** Morphology precision / recall measure fixed-vocabulary defect-shape keyword overlap against reference captions on unseen defects caught by cascade D (`scripts/unseen_failure_summary.py`). For spatial location, ground-truth mask cells and caption location claims are mapped to subsets of `{top, bottom, left, right, center}` (corners hold two edge directions; `center` applies only to the middle 3×3 cell). `5-dir F1` averages macro-F1 across all five directions (where predicting all five directions constantly yields an image-blind upper bound of 0.35), whereas `non-center 4-dir F1` averages across the four edge directions (constant `center` scores 0.00; best constant edge subset scores 0.30).
 
 ---
@@ -668,9 +667,11 @@ Back to: [T1](#t1) · [3.1](#s3-1) · [3.2](#s3-2) · [3.3](#s3-3)
 
 - **Result**: both `Linear(768, 1536)` (`swap ΔNLL` 0.028, macro-F1 0.155) and 1-stage 518px `2×2 pixel-shuffle + MLP` (361 tokens, `swap ΔNLL` 0.045, macro-F1 0.168) leave the text-only 1.5B LM blind to the image without Stage 1 alignment.
 
-### <a id="appendix-d"></a><a id="rq-2-1-t2b"></a><a id="rq-2-1-t2b-step2"></a>Appendix D. Development Archive: 2-Epoch Runs on Qwen2.5-1.5B
+### <a id="appendix-d"></a><a id="rq-2-1-t2b"></a><a id="rq-2-1-t2b-step2"></a>Appendix D. Pure Vision + Pure LLM Setting: 2-Epoch Runs on Qwen2.5-1.5B
 
-Back to: [Section 3](#s3) · Details: [Extra Analyses A5](extra_analyses.md#a5)
+Back to: [Section 4](#s4) · Details: [Extra Analyses A5](extra_analyses.md#a5)
+
+This setting pairs DINOv2 with the text-only `Qwen2.5-1.5B` LM. It is kept apart from the VL-3B main text and treated as a future direction ([Section 5](#s5)).
 
 These 2-epoch runs on text-only `Qwen2.5-1.5B-Instruct` across mixed GPUs motivated the two-stage recipe before Waves 13–14 standardised on 5 epochs and L4 / `bf16`.
 
@@ -695,6 +696,26 @@ These 2-epoch runs on text-only `Qwen2.5-1.5B-Instruct` across mixed GPUs motiva
 <a id="table-d2"></a>**Table D2.** Frozen LM → LM LoRA pairs in the 2-epoch 1.5B development runs.
 
 - Note how the 518px T4 / `fp16` degradation (driven by `fp16` gradient overflows, subsequently hardened in Wave 12) and the apparent 2-epoch LoRA jump (`0.437 → 0.629`) were both resolved once Wave 13–14 standardized on 5-epoch `bf16` training.
+
+#### <a id="appendix-d3"></a>D3. Unseen-defect hold-outs on the 1.5B LM (2 epochs)
+
+Same hold-outs and detectors as [Section 4.1](#s4-1).
+
+| run | A VLM miss (test FPR) | B probe miss (test FPR) | C kNN miss (test FPR) | E (A OR B) miss / FPR | A AUROC | B AUROC |
+|---|---|---|---|---|---|---|
+| *dev (1.5B, 2ep)* frozen LM | 13 / 256 (5.1%) (0.10) | 9 / 256 (3.5%) (0.05) | 28 / 256 (10.9%) (0.10) | 2 / 256 / 0.13 | 0.962 | 0.988 |
+| *dev (1.5B, 2ep)* + LoRA | 74 / 256 (28.9%) (0.14) | 9 / 256 (3.5%) (0.05) | 28 / 256 (10.9%) (0.10) | 5 / 256 / 0.18 | 0.875 | 0.988 |
+| *dev (1.5B, 2ep)* logical + LoRA | 23 / 85 (27.1%) (0.13) | 6 / 85 (7.1%) (0.10) | 18 / 85 (21.2%) (0.10) | 3 / 85 / 0.19 | 0.839 | 0.966 |
+| *dev (1.5B, 2ep)* ref: 3-shot + LoRA | 2 / 214 (0.9%) (0.17) | 1 / 214 (0.5%) (0.10) | 25 / 214 (11.7%) (0.10) | 0 / 214 / 0.23 | 0.991 | 0.994 |
+
+<a id="table-d3"></a>**Table D3.** Catching unseen defects with the 2-epoch 1.5B LM ([Table 7](#table-7) layout). With LoRA, the VLM's miss rate on unseen structural defects jumps from 5.1% to 28.9%; this does not happen on the 5-epoch VL-3B runs.
+
+| run | morphology recall (VLM / kNN) | morphology precision (VLM / kNN) | location 5-dir F1 (VLM / kNN / best const) | location **non-center 4-dir F1** (VLM / kNN / best const) |
+|---|---|---|---|---|
+| *dev (1.5B, 2ep)* frozen LM | 0.21 / 0.41 | 0.43 / 0.64 | 0.17 / 0.25 / 0.35 | – |
+| *dev (1.5B, 2ep)* + LoRA | 0.43 / 0.41 | 0.51 / 0.64 | 0.20 / 0.24 / 0.35 | – |
+
+<a id="table-d4"></a>**Table D4.** Describing unseen defects with the 2-epoch 1.5B LM ([Table 8](#table-8) layout). Unlike VL-3B + LoRA, the 1.5B runs do not beat nearest-neighbour caption retrieval on morphology recall.
 
 ### <a id="appendix-e"></a>Appendix E. Multimodal-Pretrained LM (VL-3B) vs. Text-Only LM (Qwen2.5-1.5B)
 
