@@ -365,19 +365,21 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 
 #### <a id="s3-6"></a>3.2.3 Token budget and grid-preserving projector
 
-[Section 3.1](#s3-1) left open whether 64 tokens limit localization. [Table 6](#table-6) varies the number of queries and replaces cross-attention with a grid-preserving pixel-shuffle projector.
+[Section 3.1](#s3-1) left open whether 64 tokens limit localization. [Table 6](#table-6) varies the number of queries and replaces cross-attention with a grid-preserving pixel-shuffle projector, and lists only the localization metrics, with native + LoRA as reference. The full table is [Table F2](#table-f2).
 
-  | projector | LM | visual tokens | Det. bal. acc | type acc | MCQ cls | 86-way macro-F1 | MCQ Localization | caption loc. recall | swap ΔNLL<sup>[[11]](#fn-11)</sup> | best val NLL<sup>[N2](#n2)</sup> |
-  |---|---|---|---|---|---|---|---|---|---|---|
-  | cross-attention, **6×6 (`q36`)** | VL-3B | **36** | 0.956 | **0.756** | **0.972** | **0.772** | 0.858 | 0.621 | **1.490** | **0.443** |
-  | cross-attention, 8×8 (`q64`, ref.) | VL-3B | 64 | 0.933 | 0.695 | 0.949 | 0.705 | 0.854 | **0.623** | 1.362 | 0.476 |
-  | cross-attention, 12×12 (`q144`) | VL-3B | 144 | **0.962** | 0.746 | 0.926 | 0.767 | **0.868** | 0.595 | 1.406 | 0.444 |
-  | 2×2 pixel-shuffle + MLP | VL-3B | 64 | 0.956 | 0.535 | 0.907 | 0.544 | 0.788 | 0.581 | 0.929 | 0.471 |
+  | projector | visual tokens | MCQ Localization | caption location recall |
+  |---|---|---|---|
+  | native + LoRA (reference) | 256 | **0.920** | 0.510 |
+  | cross-attention, 6×6 (`q36`) | 36 | 0.858 | 0.621 |
+  | cross-attention, 8×8 (`q64`) | 64 | 0.854 | **0.623** |
+  | cross-attention, 12×12 (`q144`) | 144 | 0.868 | 0.595 |
+  | 2×2 pixel-shuffle + MLP | 64 | 0.788 | 0.581 |
 
-  <a id="table-6"></a>**Table 6.** Query-token budget and grid-preserving pixel-shuffle projector (all two-stage + LoRA, VL-3B, 224px, 5 epochs). The text-only 1.5B LM run is in [Appendix E](#appendix-e).
+  <a id="table-6"></a>**Table 6.** Localization against token budget and projector form (DINOv2 rows: two-stage + LoRA, VL-3B, 224px, 5 epochs).
 
 - **Result & Analysis** *(supports [F11](#f11))*:
-  - **Fewer queries (`q36`) beat Flamingo's default 64.** Compressing 256 DINOv2 patches into 36 queries raises `type acc` by 9% over 64 queries (p = 0.035) while cutting visual tokens by another 44%. It is statistically indistinguishable from the 224px frozen-LM run (+3%, p = 0.63) and the 518px run (−2%, p = 0.77). By contrast, the deterministic `2×2 pixel-shuffle + MLP` lowers `type acc` by 23%, so flexible cross-attention pooling keeps subtle localized defects far better than rigid 2×2 patch concatenation<sup>[[14]](#fn-14)</sup>.
+  - **Token count does not limit localization.** Across 36, 64 and 144 queries, MCQ Localization varies by less than 2% (sd 0.007) and stays 6\~7% below native + LoRA. More queries do not raise caption location recall either. Keeping the patch grid with pixel-shuffle lowers MCQ Localization by 8% against `q64`. The gap is therefore not caused by compression, which points back to the LM reading positions ([Section 3.1](#s3-1), [O24](#o24)).
+  - **The other metrics barely move, except identification.** For the three cross-attention runs, Det. bal. acc, MCQ Classification, swap ΔNLL and val NLL stay within a narrow range (sd 0.015, 0.023, 0.065 and 0.019; [Table F2](#table-f2)). `type acc` is the exception: 36 queries raise it by 9% over 64 queries (p = 0.035) while cutting visual tokens by another 44%, and the deterministic pixel-shuffle lowers it by 23%, so flexible cross-attention pooling keeps subtle defects far better than rigid 2×2 patch concatenation<sup>[[14]](#fn-14)</sup>.
 
 <a id="fn-14"></a>
 <details>
@@ -699,7 +701,7 @@ Back to: [Section 3.2](#s3-ablations) · [F4](#f4) · [F12](#f12)
 
 ### <a id="appendix-f"></a>Appendix F. Spatial Coordinate Probe on Projector Outputs
 
-Back to: [Section 3.1](#s3-1) · [F11](#f11)
+Back to: [Section 3.1](#s3-1) · [Section 3.2.3](#s3-6) · [F11](#f11)
 
 MCQ Defect Localization is the one view where native + LoRA beats every aligned DINOv2 run. An initial hypothesis blamed the compression into 64 resampler tokens. Two Wave 14 experiments test it:
 
@@ -723,6 +725,17 @@ MCQ Defect Localization is the one view where native + LoRA beats every aligned 
 <a id="table-f1"></a>**Table F1.** Spatial coordinate ridge probe on defective test images (n = 219; train / val = 788 / 219, $\lambda$ selected on val; `@224px` / `@518px` use `bf16` features matching the stitch runs). Lower MAE / L2 is better; `non-center F1` averages over the four edge directions so a constant `center` guess scores 0.000<sup>[N5](#n5)</sup>.
 
 - **Mechanism conclusion**: the projector does not erase spatial coordinates; rather, **the LM is never taught how to read spatial coordinates out of the resampled grid**. Native Qwen2.5-VL benefits from large-scale 2D-RoPE spatial grounding pretraining between its native ViT and LM, whereas our Stage 1 InfoNCE pools all $Q$ queries into a single global mean vector before matching the caption, providing zero region-to-word supervision ([F11](#f11)).
+
+Full token-budget table for [Section 3.2.3](#s3-6):
+
+| projector | LM | visual tokens | Det. bal. acc | type acc | MCQ cls | 86-way macro-F1 | MCQ Localization | caption loc. recall | swap ΔNLL<sup>[[11]](#fn-11)</sup> | best val NLL<sup>[N2](#n2)</sup> |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cross-attention, **6×6 (`q36`)** | VL-3B | **36** | 0.956 | **0.756** | **0.972** | **0.772** | 0.858 | 0.621 | **1.490** | **0.443** |
+| cross-attention, 8×8 (`q64`, ref.) | VL-3B | 64 | 0.933 | 0.695 | 0.949 | 0.705 | 0.854 | **0.623** | 1.362 | 0.476 |
+| cross-attention, 12×12 (`q144`) | VL-3B | 144 | **0.962** | 0.746 | 0.926 | 0.767 | **0.868** | 0.595 | 1.406 | 0.444 |
+| 2×2 pixel-shuffle + MLP | VL-3B | 64 | 0.956 | 0.535 | 0.907 | 0.544 | 0.788 | 0.581 | 0.929 | 0.471 |
+
+<a id="table-f2"></a>**Table F2.** Query-token budget and grid-preserving pixel-shuffle projector (all two-stage + LoRA, VL-3B, 224px, 5 epochs). The text-only 1.5B LM run is in [Appendix E](#appendix-e). Back to [Section 3.2.3](#s3-6).
 
 ### <a id="appendix-g"></a><a id="s3-5"></a>Appendix G. Memory and Compute Cost across Front-Ends and LM Sizes
 
