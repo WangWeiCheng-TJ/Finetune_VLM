@@ -338,9 +338,9 @@ To see which part of the recipe is needed, [Table 4](#table-4) builds it up one 
   <a id="table-4"></a>**Table 4.** Projector and alignment build-up on the VL-3B LM (224px).
 
 - **Result & Analysis** *(supports [F4](#f4), [F6](#f6))*:
-  - **Plain MLP depends on VLM pretraining; cross-attention requires Stage 1 alignment.** On the VL-3B decoder, whose input layer was pretrained to consume MLP-merged ViT patch tokens, a single-stage 2-layer MLP projector already achieves `type acc` 0.653 (`swap ΔNLL` 1.082), trailing the two-stage frozen cross-attention projector by 8.4 points (`0.653 vs. 0.737`, discordant 14 / 32, p = 0.011; vs. two-stage LoRA `0.695`, p = 0.25) while sending 4× as many tokens (256 vs. 64). The MLP relies on that pretraining: on a text-only LM it fails ([Appendix E](#appendix-e)).
-  - **One-stage cross-attention collapses.** Trained with the LM loss alone, the resampler maps different images to nearly the same tokens (cross-image cosine 0.882) and `type acc` falls to 0.310; Stage 1 alignment lifts it to 0.737 with the LM frozen.
-  - **Before alignment, LM LoRA actively blinds the model.** On the single-stage unaligned cross-attention projector, adding LM LoRA leaves validation NLL nearly identical (0.625 → 0.624) while collapsing `swap ΔNLL` from 0.458 to **0.007** and `type acc` from 0.310 to **0.113** (below the 0.169 random-guess floor; [Table 4](#table-4)). The exact same pathology occurred on the 1.5B development LM (`swap ΔNLL` 0.382 → 0.008, `type acc` 0.254 → 0.122; [Table D2](#table-d2)). When visual tokens are initially unaligned, LoRA gives the LM enough capacity to minimise NLL via text priors alone, starving the projector of gradients. Lower validation NLL is therefore not evidence of better visual grounding.
+  - **Plain MLP depends on VLM pretraining; cross-attention requires Stage 1 alignment.** On the VL-3B decoder, whose input layer was pretrained to consume MLP-merged ViT patch tokens, a one-stage 2-layer MLP projector already works, but its `type acc` is 11% below the two-stage frozen-LM cross-attention projector (p = 0.011) while it sends 4× as many tokens<sup>[[14]](#fn-14)</sup>. The MLP relies on that pretraining: on a text-only LM it fails ([Appendix E](#appendix-e)).
+  - **One-stage cross-attention collapses.** Trained with the LM loss alone, the resampler maps different images to nearly the same tokens: cross-image cosine is 67% higher than with Stage 1. Adding Stage 1 alignment raises `type acc` by 138% with the LM frozen<sup>[[14]](#fn-14)</sup>.
+  - **Before alignment, LM LoRA actively blinds the model.** On the one-stage unaligned cross-attention projector, adding LM LoRA leaves validation NLL unchanged (−0.2%) while swap ΔNLL drops by 98% and `type acc` by 64%, to 33% below the random baseline ([Table 4](#table-4)). The same pathology occurred on the 1.5B development LM (swap ΔNLL −98%, `type acc` −52%; [Table D2](#table-d2))<sup>[[14]](#fn-14)</sup>. When visual tokens are initially unaligned, LoRA gives the LM enough capacity to minimise NLL via text priors alone, starving the projector of gradients. Lower validation NLL is therefore not evidence of better visual grounding.
 
 #### <a id="s3-2"></a>3.2.2 Stage 1 objective: contrastive text alignment vs. class-label supervision
 
@@ -359,8 +359,8 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
 
   <a id="table-5"></a>**Table 5.** Stage 1 objective ablation (224px, 64 tokens, VL-3B + LoRA, 5 epochs).
 
-  - **Embedding-space alignment drives the gain, not the class-label head.** Dropping the 86-way CE head leaves identification unchanged (`type acc` 0.690 vs. 0.695, discordant 20 / 21, exact McNemar p = 1.00; MCQ Classification 0.949 vs. 0.949, p = 1.00) and slightly improves binary detection (Binary accuracy 0.970 vs. 0.940, discordant 10 / 1, uncorrected p = 0.012) as well as validation NLL (0.424 vs. 0.476).
-  - Conversely, training Stage 1 with the 86-way CE head alone degrades `type acc` to 0.615 (discordant 21 / 38 vs. full recipe, p = 0.036) and MCQ Localization to 0.778 (vs. 0.854, p = 0.009), doubles token similarity (cosine 0.422 vs. 0.134), halves `swap ΔNLL` (0.718 vs. 1.362) and causes a Stage 2 epoch-2 val-NLL spike (1.269, [Figure B1](#figure-b1)). Linear separability in an arbitrary hyperplane is insufficient; the tokens must land near the frozen LM's lexical embeddings before generative fine-tuning begins.
+  - **Embedding-space alignment drives the gain, not the class-label head.** Relative to the full recipe, dropping the 86-way CE head leaves identification unchanged (`type acc` −0.7%, p = 1.00; MCQ Classification ±0%, p = 1.00), raises Binary accuracy by 3% (uncorrected p = 0.012) and lowers validation NLL by 11%<sup>[[14]](#fn-14)</sup>.
+  - Conversely, training Stage 1 with the 86-way CE head alone lowers `type acc` by 12% (p = 0.036) and MCQ Localization by 9% (p = 0.009), triples cross-image cosine (+215%), halves swap ΔNLL (−47%) and makes validation NLL rise by 34% at epoch 2 instead of falling ([Figure B1](#figure-b1))<sup>[[14]](#fn-14)</sup>. Linear separability in an arbitrary hyperplane is insufficient; the tokens must land near the frozen LM's lexical embeddings before generative fine-tuning begins.
   - **Caveats**: Stage 1 InfoNCE still relies on domain reference captions rather than raw unlabeled images, and both Stage 1 losses operate on **mean-pooled** visual vectors, an architectural detail that directly affects spatial localization ([Section 3.1](#s3-4)). A step-matched single-stage control without Stage 1 remains open ([O6](#o6)).
 
 #### <a id="s3-6"></a>3.2.3 Token budget and grid-preserving projector
@@ -377,7 +377,20 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
   <a id="table-6"></a>**Table 6.** Query-token budget and grid-preserving pixel-shuffle projector (all two-stage + LoRA, VL-3B, 224px, 5 epochs). The text-only 1.5B LM run is in [Appendix E](#appendix-e).
 
 - **Result & Analysis** *(supports [F11](#f11))*:
-  - **Fewer queries (`q36`) beat Flamingo's default 64.** Compressing 256 DINOv2 patches into 36 queries outperforms 64 queries on `type acc` (0.756 vs. 0.695, p = 0.035; statistically indistinguishable from 224px frozen-LM `0.737`, p = 0.63, and 518px `0.770`, p = 0.77) while cutting visual tokens by another 44%. By contrast, deterministic `2×2 pixel-shuffle + MLP` loses 16 points in `type acc` (0.535), showing that flexible cross-attention pooling extracts subtle localized defects far more effectively than rigid 2×2 patch concatenation.
+  - **Fewer queries (`q36`) beat Flamingo's default 64.** Compressing 256 DINOv2 patches into 36 queries raises `type acc` by 9% over 64 queries (p = 0.035) while cutting visual tokens by another 44%. It is statistically indistinguishable from the 224px frozen-LM run (+3%, p = 0.63) and the 518px run (−2%, p = 0.77). By contrast, the deterministic `2×2 pixel-shuffle + MLP` lowers `type acc` by 23%, so flexible cross-attention pooling keeps subtle localized defects far better than rigid 2×2 patch concatenation<sup>[[14]](#fn-14)</sup>.
+
+<a id="fn-14"></a>
+<details>
+  <summary>[14]</summary>
+  Relative values are (A − B) / B, with B the reference run named in the text.
+
+  - One-stage MLP vs. two-stage frozen-LM cross-attention: `type acc` 0.653 vs. 0.737 (discordant 14 / 32, p = 0.011); vs. two-stage + LoRA 0.695 (p = 0.25); 256 vs. 64 tokens; MLP swap ΔNLL 1.082.
+  - One-stage vs. two-stage cross-attention, frozen LM: cross-image cosine 0.882 vs. 0.527; `type acc` 0.310 vs. 0.737.
+  - One-stage cross-attention, frozen LM → + LoRA: val NLL 0.625 → 0.624; swap ΔNLL 0.458 → 0.007; `type acc` 0.310 → 0.113 (random baseline 0.169). 1.5B development LM: swap ΔNLL 0.382 → 0.008; `type acc` 0.254 → 0.122.
+  - InfoNCE-only vs. full Stage 1: `type acc` 0.690 vs. 0.695 (discordant 20 / 21); MCQ Classification 0.949 vs. 0.949; Binary accuracy 0.970 vs. 0.940 (discordant 10 / 1); val NLL 0.424 vs. 0.476.
+  - CE-only vs. full Stage 1: `type acc` 0.615 vs. 0.695 (discordant 21 / 38); MCQ Localization 0.778 vs. 0.854; cross-image cosine 0.422 vs. 0.134; swap ΔNLL 0.718 vs. 1.362; val NLL 0.946 at epoch 1 → 1.269 at epoch 2.
+  - `q36` vs. `q64`: `type acc` 0.756 vs. 0.695 (discordant 23 / 10); vs. 224px frozen LM 0.737; vs. 518px 0.770. Pixel-shuffle + MLP: 0.535.
+</details>
 
 ### <a id="swap-tracks"></a><a id="t2b-swap-tracks"></a>The swap indicator as a check for an LM that ignores the image (not a fine-grained model selector)
 
