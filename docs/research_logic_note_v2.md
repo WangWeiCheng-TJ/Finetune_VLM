@@ -207,7 +207,7 @@ Both sides contribute to the failure, but not equally. Adapting the LM alone fix
 
 ## <a id="s3"></a>3. How to Fix It for Seen Tasks? (Visual Front-End Alignment and Joint Adaptation)
 
-Section 2 locates most of the identification gap in the native visual tokens: a linear probe on frozen DINOv2 features reads out far more defect detail. A probe, however, only outputs a class label. This section builds the VLM on that front-end, keeping the same Qwen2.5-VL-3B LM, and aims to adapt the visual embedding so that the LM can read the same detail out end-to-end, as labels, captions and answers to questions ([Section 3.1](#s3-1)). We tried two different projectors, first an MLP and then a cross-attention resampler, as well as how they are trained. [Section 3.1](#s3-1) reports the main result on all four task views, and [Section 3.2](#s3-ablations) ablates the training stages, the Stage 1 objective and the projector form. If the visual front-end can align with the LM embedding space, a defect-aware VLM can be built from an off-the-shelf encoder and an unchanged LM by training only the projector. Furthermore, because DINOv2 is pretrained without labels, this setup can later be extended by self-supervised fine-tuning on unlabeled factory images<sup>[[9]](#fn-9)</sup>.
+Section 2 locates most of the identification gap in the native visual tokens: a linear probe on frozen DINOv2 features reads out far more defect detail. A probe, however, only outputs a class label. This section builds the VLM on that front-end, keeping the same Qwen2.5-VL-3B LM, and aims to adapt the visual embedding so that the LM can read the same detail out end-to-end, as labels, captions and answers to questions ([Section 3.1](#s3-1)). We tried two different projectors, first an MLP and then a cross-attention resampler, as well as how they are trained. [Section 3.1](#s3-1) reports the main result on all four task views, [Section 3.2](#s3-ablations) ablates the training stages, the Stage 1 objective and the projector form, and [Section 3.3](#swap-tracks) tests whether the swap indicator can also rank models. If the visual front-end can align with the LM embedding space, a defect-aware VLM can be built from an off-the-shelf encoder and an unchanged LM by training only the projector. Furthermore, because DINOv2 is pretrained without labels, this setup can later be extended by self-supervised fine-tuning on unlabeled factory images<sup>[[9]](#fn-9)</sup>.
 
 <a id="fn-9"></a>
 <details>
@@ -393,7 +393,7 @@ Does two-stage alignment work because InfoNCE pulls visual tokens into the LM's 
   - `q36` vs. `q64`: `type acc` 0.756 vs. 0.695 (discordant 23 / 10); vs. 224px frozen LM 0.737; vs. 518px 0.770. Pixel-shuffle + MLP: 0.535.
 </details>
 
-### <a id="swap-tracks"></a><a id="t2b-swap-tracks"></a>The swap indicator as a check for an LM that ignores the image (not a fine-grained model selector)
+### <a id="swap-tracks"></a><a id="t2b-swap-tracks"></a>3.3 The swap indicator as a check for an LM that ignores the image (not a fine-grained model selector)
 
 To see whether the swap indicator can also rank models, [Figure 8](#figure-8) plots `type acc` against swap ΔNLL for every 5-epoch VL-3B run.
 
