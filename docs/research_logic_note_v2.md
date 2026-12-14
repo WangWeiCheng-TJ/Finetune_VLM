@@ -421,10 +421,9 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
 - **Result & Analysis** (sources: `unseen_report.json` of each run and `results/wave14_summary/unseen_failure_summary.md`) *(supports [F7](#f7))*:
 
-  | run | A VLM miss (test FPR) | B probe miss (test FPR) | C kNN miss (test FPR) | E (A OR B) miss / FPR | A AUROC | B AUROC |
-
   A defect type never seen in training should still be flagged as abnormal. [Table 7](#table-7) counts how many unseen defects each detector misses at a fixed false-alarm rate on normal parts.
 
+  | run | A VLM miss (test FPR) | B probe miss (test FPR) | C kNN miss (test FPR) | E (A OR B) miss / FPR | A AUROC | B AUROC |
   |---|---|---|---|---|---|---|
   | **VL-3B (5ep)** frozen LM | **10 / 256 (3.9%)** (0.13) | 12 / 256 (4.7%) (0.02) | 29 / 256 (11.3%) (0.11) | 3 / 256 / 0.14 | 0.971 | **0.986** |
   | **VL-3B (5ep)** + LoRA | 14 / 256 (5.5%) (0.19) | **12 / 256 (4.7%)** (0.02) | 29 / 256 (11.3%) (0.11) | 4 / 256 / 0.22 | 0.965 | **0.986** |
@@ -437,12 +436,11 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
   <a id="table-7"></a>**Table 7.** Catching unseen defects at the 10% validation-FPR threshold, plus threshold-free AUROC against normal test images (`n = 83`).
 
-  - **Unseen structural detection matches the DINOv2 probe in miss rate, without the 1.5B LoRA collapse.** On the 256 unseen structural defects, `VL-3B frozen` misses 10 (3.9%) and `VL-3B + LoRA` misses 14 (5.5%), statistically tied with each other (discordant 9 / 5, p = 0.42) and with the DINOv2 ridge probe's 12 misses (`4.7%`; p = 0.80 and p = 0.81), while beating unsupervised patch kNN (`29` misses, p = 0.0019 and p = 0.028). The dramatic LoRA miss-rate jump observed in development (`5.1% → 28.9%` on 1.5B at 2 epochs) does not occur on the converged 5-epoch VL-3B setup. However, the ridge probe maintains much tighter threshold calibration on normal test images (test FPR 0.024 vs. 0.133–0.193 for the VLM), giving the probe a higher threshold-free AUROC (0.986 vs. 0.971 / 0.965).
-
-  | run | morphology recall (VLM / kNN) | morphology precision (VLM / kNN) | location 5-dir F1 (VLM / kNN / best const) | location **non-center 4-dir F1** (VLM / kNN / best const) |
+  - **The VLM catches unseen structural defects as well as the DINOv2 probe.** On the 256 unseen structural defects, the frozen-LM and LoRA VL-3B runs are statistically tied with each other (p = 0.42) and with the ridge probe (p = 0.80 and 0.81), and miss 66% and 52% fewer defects than unsupervised patch kNN (p = 0.0019 and 0.028). The LoRA miss-rate jump seen in the 2-epoch 1.5B development runs does not occur here. The probe is better calibrated, though: at the same validation threshold, the VLM's false-alarm rate on normal test images is 5.5\~8× the probe's<sup>[[15]](#fn-15)</sup>.
 
   Catching an unseen defect is only half the job. [Table 8](#table-8) checks whether the VLM also describes it better than copying the nearest training caption.
 
+  | run | morphology recall (VLM / kNN) | morphology precision (VLM / kNN) | location 5-dir F1 (VLM / kNN / best const) | location **non-center 4-dir F1** (VLM / kNN / best const) |
   |---|---|---|---|---|
   | **VL-3B (5ep)** frozen LM | **0.46** / 0.41 | **0.65** / 0.64 | 0.28 / 0.25 / 0.35 | **0.35** / 0.29 / 0.30 |
   | **VL-3B (5ep)** + LoRA | **0.60** / 0.41 | **0.71** / 0.64 | 0.33 / 0.25 / 0.35 | **0.39** / 0.29 / 0.30 |
@@ -453,37 +451,43 @@ All primary conclusions below are based on the **Wave 14 main setup** (518px DIN
 
   <a id="table-8"></a>**Table 8.** Describing unseen defects caught by cascade D: VLM generated caption vs. copying the nearest training caption (kNN)<sup>[N5](#n5)</sup>. `non-center 4-dir F1` excludes `center` so a constant `"center"` guess scores 0.00; *best const* is the highest possible score of any fixed image-blind direction set on the same images (`0.35` for 5-dir by predicting all directions; `0.30` for non-center; `0.32 / 0.14` on logical).
 
-  - **Local visual descriptions transfer across defect classes.** Contrary to the 2-epoch 1.5B runs, `VL-3B + LoRA` substantially outperforms nearest-neighbour caption retrieval on unseen structural defects in morphology recall (**0.60 vs. 0.41**), morphology precision (**0.71 vs. 0.64**) and non-center spatial direction F1 (**0.392 vs. 0.287 kNN**, surpassing the 0.297 upper bound of any image-blind constant answer). Because visual descriptors such as cracks, scratches or stains recur across different objects, the aligned LM describes *what an unseen structural anomaly looks like and roughly where it sits* even when it lacks the class label.
+  - **Local visual descriptions transfer across defect classes.** On unseen structural defects, `VL-3B + LoRA` beats nearest-neighbour caption retrieval by 46% in morphology recall, 11% in morphology precision and 37% in non-center direction F1, and its direction F1 is 32% above the best image-blind constant answer<sup>[[15]](#fn-15)</sup>. Cracks, scratches and stains recur across objects, so the aligned LM describes what an unseen structural anomaly looks like and roughly where it sits, even without its class name.
+
+- **Conclusion**: the aligned VLM flags unseen structural defects as reliably as the DINOv2 probe and describes them better than retrieval, but its threshold is less well calibrated on normal parts.
 
 ### <a id="s4-2"></a><a id="u2"></a>4.2 U2. Where does the open-set system actually break?
 
-1. **Closed-set sibling forcing**: because the novel defect name is absent from the classify options, the VLM achieves 0.0% exact type naming and maps unseen structural anomalies onto visually similar seen defects of the same part; for example, `bottle/broken_small → broken_large` (73% frozen, 100% LoRA), `hazelnut/crack → cut` (72% / 89%) and `capsule/scratch → faulty_imprint` (43% / 78%). Overall escape to `good` on unseen structural defects is 9.8% (frozen) and 10.5% (+ LoRA), concentrated in subtle deformations like `transistor/bent_lead → good` (70% / 40%).
-2. **Logical anomalies are the true detection blind spot**: when holding out the 6 logical anomaly classes, `VL-3B + LoRA` misses 20.0% (17 / 85, vs. 9.4% for the ridge probe, discordant 3 / 12, p = 0.035) and calls 36.5% `good` in multi-way classification. In particular, **`cable/cable_swap` (12 / 12 = 100%) and `transistor/misplaced` (9 / 10 = 90%) are almost universally classified as `good`**, and non-center location F1 collapses to 0.14. Locally valid textures arranged in an invalid global configuration defeat both local patch kNN (21.2% miss) and the aligned VLM.
-3. **Condition-name blindness under zero-shot text prompting ([Table 9](#table-9))**: can we simply tell the fine-tuned VLM the name of a new defect $C$ in the prompt (*"Does this image show the defect C?"*)? Evaluating across 13 held-out structural types (`pill/combined` excluded: only 2 normal training images; 39 episodes, `results/w14l4_final_evals/promptable_oneshot_vl3b.json`) exposes a critical failure mode:
+- **Result & Analysis** *(supports [F7](#f7))*:
+  - **Closed-set sibling forcing.** The novel defect name is not among the classify options, so exact naming of unseen types is 0%. The VLM maps an unseen defect onto a visually similar seen defect of the same part, e.g. `bottle/broken_small → broken_large` (73% frozen, 100% LoRA), `hazelnut/crack → cut` (72% / 89%) and `capsule/scratch → faulty_imprint` (43% / 78%). About 10% of unseen structural defects escape as `good` (9.8% frozen, 10.5% LoRA), mostly subtle deformations such as `transistor/bent_lead` (70% / 40%).
+  - **Logical anomalies are the real detection blind spot.** With the 6 logical anomaly classes held out, `VL-3B + LoRA` misses 2.1× as many as the ridge probe (p = 0.035) and calls 36.5% of them `good`; `cable/cable_swap` (12 / 12) and `transistor/misplaced` (9 / 10) are almost always called `good`, and non-center direction F1 drops to 0.14<sup>[[15]](#fn-15)</sup>. Locally valid textures in an invalid global layout defeat both local patch kNN and the aligned VLM.
 
-   | verification arm | AUROC vs. normal | AUROC vs. hard neg. (seen defects) | recall @ 10% val FPR | FPR on normal | **FPR on hard neg.** | wrong-cond. flip rate |
-   |---|---|---|---|---|---|---|
-   | native VL-3B, zero-shot (prompt only) | 0.873 | 0.635 | 0.340 | 0.074 | 0.250 | 0.409 |
-   | native VL-3B, one-shot (prompt + pos/norm refs) | 0.859 | **0.704** | 0.640 | 0.100 | 0.310 | **0.853** |
-   | **stitch VL-3B + LoRA, zero-shot** | **0.963** | 0.608 | **0.907** | 0.121 | **0.874** | 0.392 |
-   | DINOv2 prototype, one-shot (no LM) | 0.886 | 0.681 | 0.717 | 0.124 | 0.463 | – |
+  Naming the new defect in the prompt (*"Does this image show the defect C?"*) is the cheapest fix. To test it, [Table 9](#table-9) asks about each of 13 held-out structural types (`pill/combined` excluded: only 2 normal training images; 39 episodes, `results/w14l4_final_evals/promptable_oneshot_vl3b.json`) and also shows the model seen defects of the same part as hard negatives.
 
-   <a id="table-9"></a>**Table 9.** Prompted and one-shot verification of a named unseen defect type $C$ (thresholds calibrated at 10% validation-normal FPR, pooled; *wrong-cond. flip* = share of originally positive answers that flip to No when $C$ is replaced by a wrong defect name).
+  | verification arm | AUROC vs. normal | AUROC vs. hard neg. (seen defects) | recall @ 10% val FPR | FPR on normal | **FPR on hard neg.** | wrong-cond. flip rate |
+  |---|---|---|---|---|---|---|
+  | native VL-3B, zero-shot (prompt only) | 0.873 | 0.635 | 0.340 | 0.074 | 0.250 | 0.409 |
+  | native VL-3B, one-shot (prompt + pos/norm refs) | 0.859 | **0.704** | 0.640 | 0.100 | 0.310 | **0.853** |
+  | **stitch VL-3B + LoRA, zero-shot** | **0.963** | 0.608 | **0.907** | 0.121 | **0.874** | 0.392 |
+  | DINOv2 prototype, one-shot (no LM) | 0.886 | 0.681 | 0.717 | 0.124 | 0.463 | – |
 
-   Although `stitch VL-3B + LoRA` achieves 0.963 AUROC against normal parts, **it fires falsely on 87.4% of seen hard-negative defects of the same object** (AUROC vs. hard negatives 0.608; wrong-condition flip rate 0.392). Fine-tuning turns Yes/No defect queries into a generic anomaly detector that responds *"Yes"* whenever *any* defect is visible, ignoring the specific unseen condition name in the prompt. Providing one positive and one normal reference image to native VL-3B (`native, one-shot`) or using a training-free DINOv2 prototype lowers hard-negative FPR substantially (0.310 and 0.463), though discrimination among sibling defects remains noisy (AUROC 0.68–0.70).
+  <a id="table-9"></a>**Table 9.** Prompted and one-shot verification of a named unseen defect type $C$ (thresholds calibrated at 10% validation-normal FPR, pooled; *wrong-cond. flip* = share of originally positive answers that flip to No when $C$ is replaced by a wrong defect name).
+
+  - **The fine-tuned VLM ignores the condition name.** `stitch VL-3B + LoRA` separates defects from normal parts well, but **fires on 87.4% of seen hard-negative defects of the same object**. Fine-tuning turns the Yes / No query into a generic anomaly detector that answers *"Yes"* whenever any defect is visible. One positive and one normal reference image for native VL-3B, or a training-free DINOv2 prototype, lower the hard-negative false-alarm rate by 65% and 47%, though telling sibling defects apart stays noisy (AUROC 0.68\~0.70)<sup>[[15]](#fn-15)</sup>.
+
+- **Conclusion**: the open-set system breaks in three places. It cannot name an unseen defect, it misses logical anomalies, and a fine-tuned Yes / No query does not read the defect name it is given.
 
 ### <a id="s4-3"></a>4.3 System-level mitigation
 
-Because no single component solves open-set naming and logical anomalies zero-shot, practical deployment requires layered safeguards:
+Because no single component solves open-set naming and logical anomalies, deployment needs layered safeguards.
 
-- **Vision-aided anomaly cascade (`E = A OR B`)**: combining the VLM with the DINOv2 ridge probe cuts unseen structural misses to 3–4 / 256 (`1.2–1.6%`) and unseen logical misses to 5 / 85 (`5.9%`), trading off higher normal test FPR (0.14–0.22; [Table 7](#table-7)). Where strict normal-FPR calibration is required, the standalone DINOv2 probe (`B`, test FPR 0.024) is preferable as the primary binary gate.
-- **3-shot onboarding (retraining with 3 labelled images per new type)**: adding just 3 examples per held-out class ([Table 7](#table-7), `ref: 3-shot + LoRA`) reduces VLM misses on the remaining 214 test defects to 6 (`2.8%`), lifts exact new-type naming from `0.0%` to **`43.5%` (`93 / 214`)**, and raises morphology recall / precision to `0.84 / 0.88`. While this constitutes lightweight retraining rather than open-set recognition, 3 images per defect mode is inexpensive once an anomaly gate flags a novel cluster.
-- **Visual-grounded Case-RAG refusal gate** ([case_rag.py](../src/engine/case_rag.py), [eval_case_rag_suite.py](../scripts/eval_case_rag_suite.py)): instead of trusting the VLM's label directly, its structured caption keywords are matched against historical cases (proxied leave-one-out on the eval split); `visual-grounded` mode additionally refuses and routes to manual review whenever the in-run DINOv2 probe disagrees with the VLM's predicted class.
-
-  | VL-3B (5ep) run | gate mode | correct-type match (desired high) | wrong-type refusal (desired high) | normal FP refusal | unseen held-out refusal |
+- **Result & Analysis**:
+  - **Vision-aided anomaly cascade (`E = A OR B`).** Adding the DINOv2 ridge probe to the VLM cuts misses by about 70% on both unseen structural and unseen logical defects, at a higher false-alarm rate on normal parts ([Table 7](#table-7))<sup>[[15]](#fn-15)</sup>. Where the normal false-alarm rate must stay low, the probe alone (`B`) is the better primary gate.
+  - **3-shot onboarding (retraining with 3 labelled images per new type).** Three examples per held-out class ([Table 7](#table-7), `ref: 3-shot + LoRA`) keep VLM misses on the remaining 214 test defects at 2.8% and lift exact naming of the new types from 0% to 43.5%<sup>[[15]](#fn-15)</sup>. This is lightweight retraining rather than open-set recognition, but 3 images per defect mode are cheap once an anomaly gate flags a new cluster.
+  - **Visual-grounded Case-RAG refusal gate** ([case_rag.py](../src/engine/case_rag.py), [eval_case_rag_suite.py](../scripts/eval_case_rag_suite.py)). The VLM's caption keywords are matched against historical cases (proxied leave-one-out on the eval split); the `visual-grounded` mode also refuses and routes to manual review whenever the in-run DINOv2 probe disagrees with the VLM's class.
 
   The VLM cannot name an unseen defect, so a wrong label should be refused rather than trusted. [Table 10](#table-10) measures how often each gate does so.
 
+  | VL-3B (5ep) run | gate mode | correct-type match (desired high) | wrong-type refusal (desired high) | normal FP refusal | unseen held-out refusal |
   |---|---|---|---|---|---|
   | stitch 224px + LoRA (`q64`) | text-only | 97.4% (149/153) | 0.0% (0/55) | 57.1% (4/7) | – |
   | stitch 224px + LoRA (`q64`) | **visual-grounded** | 84.3% (129/153) | **69.1% (38/55)** | **100.0% (7/7)** | – |
@@ -496,9 +500,23 @@ Because no single component solves open-set naming and logical anomalies zero-sh
 
   <a id="table-10"></a>**Table 10.** Case-RAG refusal performance on images flagged defective by the VLM (`results/wave14_case_rag_suite/case_rag_suite.md`, VL-3B 5-epoch runs; counts `k/n` in parentheses). *Unseen held-out refusal* is the share of flagged unseen defects safely routed to manual review rather than matched to a seen sibling's historical case (lower-bound estimate under `eval_loo`).
 
-  - **Self-consistent text hallucination**: a text-only RAG gate catches almost **none** of the VLM's misclassifications (`0.0–4.8%` on seen splits; `1.9–2.2%` on unseen splits, where **96.9%** of flagged unseen structural defects retrieve a matching historical case from the wrong seen sibling class because the VLM's caption aligns with its mispredicted label). Adding the independent DINOv2 probe cross-check (`visual-grounded`) intercepts **59.8%** of flagged unseen structural defects and **100%** of normal false positives, at a ~14–16 point trade-off in automatic pass-through on correct predictions.
+  - **A text-only gate trusts the VLM's own hallucination.** It refuses almost none of the VLM's wrong labels, because the caption agrees with the wrong label: 96.9% of flagged unseen structural defects retrieve a historical case from the wrong seen sibling. The DINOv2 cross-check refuses 59.8% of flagged unseen structural defects and every normal false positive, at the cost of passing 13\~16% fewer correct predictions automatically<sup>[[15]](#fn-15)</sup>.
 
----
+- **Conclusion**: no single safeguard is enough. The probe cascade covers missed detections, a few labelled images fix naming, and an independent visual check catches labels that the caption alone would confirm.
+
+<a id="fn-15"></a>
+<details>
+  <summary>[15]</summary>
+  Relative values are (A − B) / B, with B the reference named in the text.
+
+  - Unseen structural misses: VL-3B frozen 10 / 256, + LoRA 14 / 256 (discordant 9 / 5), ridge probe 12 / 256, patch kNN 29 / 256. Test false-alarm rate on normal images: VLM 0.133 / 0.193 vs. probe 0.024; AUROC 0.971 / 0.965 vs. 0.986. 1.5B 2-epoch development: 5.1% → 28.9% with LoRA.
+  - Descriptions of unseen structural defects (`VL-3B + LoRA` vs. kNN): morphology recall 0.60 vs. 0.41; precision 0.71 vs. 0.64; non-center 4-dir F1 0.392 vs. 0.287, best image-blind constant 0.297.
+  - Logical hold-out: VLM misses 17 / 85 (20.0%) vs. probe 8 / 85 (9.4%, discordant 3 / 12).
+  - Hard-negative false-alarm rate: stitch 0.874; native one-shot 0.310; DINOv2 prototype 0.463.
+  - Cascade `E`: unseen structural misses 3 / 256 (frozen) and 4 / 256 (LoRA) vs. 10 and 14 for the VLM alone; unseen logical 5 / 85 vs. 17; normal false-alarm rate 0.14 / 0.22 vs. 0.13 / 0.19.
+  - 3-shot + LoRA: 6 / 214 misses (2.8%, on a different test set from the zero-shot runs); exact naming 93 / 214; morphology recall / precision 0.84 / 0.88.
+  - Case-RAG: text-only refusal of wrong labels 0.0\~4.8% (seen) and 1.9\~2.2% (unseen) vs. visual-grounded 54.8\~69.1%; automatic pass-through of correct predictions 95.3\~98.6% (text-only) vs. 80.0\~84.3% (visual-grounded).
+</details>
 
 ## <a id="s5"></a>5. Next Direction: Edge Quantization Fidelity, Domain SSL and Spatial Alignment
 
