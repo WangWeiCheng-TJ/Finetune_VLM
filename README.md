@@ -65,4 +65,14 @@ The experiments use the DS-MVTec subset of [MMAD](https://github.com/jam-cc/MMAD
 
 ## Citation
 
-Please cite this work with [`CITATION.cff`](CITATION.cff). A Zenodo DOI will be added with the first archived release.
+```bibtex
+@misc{wang2026replacing,
+  title     = {How Far Does Replacing the Visual Front-End Take a {VLM}? A Case Study in Industrial Defect Inspection},
+  author    = {Wang, Wei-Cheng},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25393651},
+  url       = {https://doi.org/10.5281/zenodo.25393651},
+  note      = {Preprint}
+}
+```
