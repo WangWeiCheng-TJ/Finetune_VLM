@@ -1,0 +1,5 @@
+align:
+  stage1:
+    cls_weight: 0.0
+  stage2:
+    aux_cls_weight: 0.0

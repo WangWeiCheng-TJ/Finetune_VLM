@@ -161,17 +161,24 @@ def test_optional_llm_lora_is_absent_from_every_pre_wave5_config():
     for name in ALL_CONFIGS:
         raw = raw_config(name)
         if "llm" in raw:
-            assert ("lora" in raw["llm"]) == name.endswith("_lora.yaml"), name
+            # Wave 13-15 configs repeat an older name with a _vl3b suffix (VL-3B decoder), so the suffix is dropped first
+            assert ("lora" in raw["llm"]) == name.removesuffix(".yaml").removesuffix("_vl3b").endswith("_lora"), name
 
 
 # Wave 6 (2) and Wave 6.5 (explicit logical-unseen, 3-shot onboarding): the only configs with a held-out split
 HOLDOUT_CONFIGS = ["fewshot3_dinov2_resampler_hires518_2stage_lora.yaml", "unseen_dinov2_resampler_hires518_2stage.yaml",
                    "unseen_dinov2_resampler_hires518_2stage_lora.yaml",
-                   "unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml"]
+                   "unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml",
+                   # Wave 14: the same four hold-out runs on the VL-3B decoder
+                   "fewshot3_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
+                   "unseen_dinov2_resampler_hires518_2stage_vl3b.yaml",
+                   "unseen_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
+                   "unseen_logical_dinov2_resampler_hires518_2stage_lora_vl3b.yaml"]
 
 
 def test_holdout_defects_only_in_the_wave6_configs():
-    assert set(HOLDOUT_CONFIGS) <= set(ALL_CONFIGS) and len(ALL_CONFIGS) == 21  # + Wave 7 baseline_native_vlm_lora
+    # 21 up to Wave 7 (+ baseline_native_vlm_lora), 12 more in Waves 13-14, 1 in Wave 15 (two-stage MLP)
+    assert set(HOLDOUT_CONFIGS) <= set(ALL_CONFIGS) and len(ALL_CONFIGS) == 34
     for name in ALL_CONFIGS:  # the 17 other configs have no such field, so their config hashes are unchanged
         raw = raw_config(name)
         assert ("holdout_defects" in raw["split"]) == (name in HOLDOUT_CONFIGS), name

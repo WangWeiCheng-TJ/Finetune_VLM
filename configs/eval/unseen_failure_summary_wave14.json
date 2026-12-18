@@ -1,0 +1,7 @@
+{"out_dir": "results/wave14_summary",
+ "runs": [
+  {"key": "frozen", "label": "Unseen, frozen LM (VL-3B)", "session": "w14l4-vl3b-unseen-frozen-e5", "run_name": "unseen_dinov2_resampler_hires518_2stage_vl3b__bf16__epochs5", "required": true},
+  {"key": "lora", "label": "Unseen, + LoRA (VL-3B)", "session": "w14l4-vl3b-unseen-lora-e5", "run_name": "unseen_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5", "required": true},
+  {"key": "logical", "label": "Unseen logical, + LoRA (VL-3B)", "session": "w14l4-vl3b-unseen-logical-e5", "run_name": "unseen_logical_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5", "required": true},
+  {"key": "fewshot3", "label": "Few-shot (3 per type), + LoRA (VL-3B)", "session": "w14l4-vl3b-fewshot3-e5", "run_name": "fewshot3_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5", "required": true}
+ ]}

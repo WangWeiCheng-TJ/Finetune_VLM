@@ -15,7 +15,8 @@ Prints a JSON summary and exits 0 when every check passes, 1 otherwise.
 4. ``pack_list``: ``colab/pack_for_colab.py`` packs everything a Colab run needs: every ``INCLUDE`` entry exists,
    every ``src.*`` / ``colab.*`` import in a packed ``.py`` file resolves to a packed module, every
    ``configs/...yaml`` path named in a packed ``.py`` / ``.ipynb`` file is packed, and every ``configs/*.yaml`` is
-   reachable from ``colab/colab_runner.py`` or ``colab/run_colab_gpu.ipynb``.
+   reachable from ``colab/colab_runner.py``, ``colab/run_colab_gpu.ipynb`` or a ``scripts/run_*_colab.sh`` wave
+   launcher (those pack their own bundle and start configs the runner does not list).
 """
 from __future__ import annotations
 
@@ -149,8 +150,10 @@ def check_pack_list(repo_root: Path) -> dict:
         problems += [f"{rel}: names {ref}, which the bundle does not hold" for ref in sorted(refs - packed)]
         if rel in ("colab/colab_runner.py", "colab/run_colab_gpu.ipynb"):
             reachable |= refs
+    for sh in sorted((repo_root / "scripts").glob("run_*_colab.sh")):
+        reachable |= set(CONFIG_REF.findall(sh.read_text(encoding="utf-8")))
     configs = sorted(f"configs/{p.name}" for p in (repo_root / "configs").glob("*.yaml"))
-    problems += [f"{c}: not reachable from colab_runner.py or run_colab_gpu.ipynb" for c in configs
+    problems += [f"{c}: not reachable from colab_runner.py, run_colab_gpu.ipynb or scripts/run_*_colab.sh" for c in configs
                  if c not in reachable]
     problems += [f"{item}: in INCLUDE but nothing of it is packed" for item in INCLUDE
                  if not any(r == item or r.startswith(f"{item}/") for r in packed)]

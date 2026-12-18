@@ -131,10 +131,11 @@ def main() -> None:
         report["runs"][str(run_dir.as_posix())] = out
         for name in ("mcq", "binary"):
             s = out[name]
+            f3 = lambda v: "n/a" if v is None else f"{v:.3f}"  # precision is undefined when a class is never predicted
             print(f"{manifest['run_name']:28} {name:6} n={s['n']} (def {s['n_defective']} / norm {s['n_normal']}) "
-                  f"acc={s['accuracy']:.3f} | defective P={s['defective']['precision']:.3f} "
-                  f"R={s['defective']['recall']:.3f} | normal P={s['normal']['precision']:.3f} "
-                  f"R={s['normal']['recall']:.3f} | macroF1={s['macro_f1']:.3f} balAcc={s['balanced_accuracy']:.3f} "
+                  f"acc={f3(s['accuracy'])} | defective P={f3(s['defective']['precision'])} "
+                  f"R={f3(s['defective']['recall'])} | normal P={f3(s['normal']['precision'])} "
+                  f"R={f3(s['normal']['recall'])} | macroF1={f3(s['macro_f1'])} balAcc={f3(s['balanced_accuracy'])} "
                   f"| {s['confusion']}")
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(report, indent=1), encoding="utf-8")

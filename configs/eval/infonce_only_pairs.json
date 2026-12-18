@@ -1,0 +1,19 @@
+{
+  "mmad_json": "~/.cache/huggingface/hub/datasets--jiang-cc--MMAD/snapshots/13e5c0e403fb9c9a09babfab20027bc03736fb97/mmad.json",
+  "out_dir": "results/infonce_only_pairs",
+  "figure": "docs/figures/infonce_only_pairs.png",
+  "pairs": [
+    {"key": "224_frozen_q64", "label": "224px, frozen LM, 64 tok",
+     "full": "results/w14l4-vl3b-2stage-frozen-e5/stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5",
+     "infonce": "results/w15l4-vl3b-2stage-frozen-infonce-e5/stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5__stage1_infonce_only"},
+    {"key": "224_lora_q64", "label": "224px, + LoRA, 64 tok",
+     "full": "results/w13l4-vl3b-2stage-lora-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5",
+     "infonce": "results/w13l4-vl3b-s1-infonce-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_infonce_only__epochs5"},
+    {"key": "518_lora_q64", "label": "518px, + LoRA, 64 tok",
+     "full": "results/w13l4-vl3b-hires518-lora-e5/stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5",
+     "infonce": "results/w15l4-vl3b-hires518-lora-infonce-e5/stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5__stage1_infonce_only"},
+    {"key": "224_lora_q36", "label": "224px, + LoRA, 36 tok",
+     "full": "results/w14l4-vl3b-q36-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__q36",
+     "infonce": "results/w15l4-vl3b-q36-infonce-e5/stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__stage1_infonce_only__q36"}
+  ]
+}

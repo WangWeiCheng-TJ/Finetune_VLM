@@ -1,7 +1,7 @@
 """Pull a Colab session back, re-verify every run manifest and write ``results_summary.md``.
 
-    D:\\Program\\envs\\pytorch\\python.exe colab/pull_from_colab.py ^
-        --src "G:/My Drive/finetune_vlm/runs/20261201-0930.zip" --dest results
+    python colab/pull_from_colab.py \
+        --src "<Drive>/finetune_vlm/runs/20261201-0930.zip" --dest results
 
 ``--src`` is either the session folder as synced by Google Drive for Desktop or the
 ``<session>.zip`` that ``colab_runner.py`` writes next to it. The session is copied (or unzipped) to

@@ -1,7 +1,7 @@
 """Pack the code and configs into a zip for Colab, after checking the git work tree is clean.
 
-    D:\\Program\\envs\\pytorch\\python.exe colab/pack_for_colab.py --out-dir dist ^
-        --drive-dir "G:/My Drive/finetune_vlm/bundles"
+    python colab/pack_for_colab.py --out-dir dist \
+        --drive-dir "<Drive>/finetune_vlm/bundles"
 
 The zip holds ``src/``, ``configs/``, ``colab/``, ``requirements.txt`` and ``bundle_manifest.json``
 (git commit, dirty flag, SHA256 of every packed file). A dirty tree is refused unless

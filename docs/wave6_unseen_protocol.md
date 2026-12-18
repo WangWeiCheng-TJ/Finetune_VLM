@@ -1,6 +1,6 @@
 # Wave 6協定：未見瑕疵類型的漏檢與解釋測試(Unseen-Defect Escape Test)
 
-本檔在跑任何Wave 6實驗之前寫好並commit，鎖定未見瑕疵清單、判定器、指標與5條裁決準則。來源是Gemini與Claude兩輪對攻後的共識(`tsmc_debate_r2_claude.md`第5節)。跑完之後只能照這裡的規則讀數字，不能回頭改規則或換seed重抽。
+本檔在跑任何Wave 6實驗之前寫好並commit，鎖定未見瑕疵清單、判定器、指標與5條裁決準則。來源是兩輪設計審查後的共識。跑完之後只能照這裡的規則讀數字，不能回頭改規則或換seed重抽。
 
 ## 1. 要回答的兩個問題
 
@@ -93,10 +93,10 @@ seed=0抽中的14種全部是structural，所以`unseen_logical`子集是空的�
 
 ```powershell
 # 本地toy(CPU，tiny random模型)：toy_unseen.yaml把min_defects_in_category放寬成2
-D:\Program\envs\pytorch\python.exe -m src.engine.pipeline --config configs/unseen_dinov2_resampler_hires518_2stage.yaml `
+python -m src.engine.pipeline --config configs/unseen_dinov2_resampler_hires518_2stage.yaml `
     --overlay configs/overlays/toy_tiny.yaml --overlay configs/overlays/toy_unseen.yaml ...
 # 3個seed的裁決準則5
-D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval aggregate --reports <seed0>/unseen_report.json `
+python -m src.engine.unseen_eval aggregate --reports <seed0>/unseen_report.json `
     <seed1>/unseen_report.json <seed2>/unseen_report.json --out rule5.json
 ```
 
@@ -111,7 +111,7 @@ D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval aggregate --reports
 
 ## 9. Wave 6.5增補(Round 3之後、跑任何held-out run之前加入)
 
-第1~8節不動，5條準則仍是唯一的事先裁決。Round 3提出三個缺口(`docs/tsmc_vlm_debate_report.md`第三節)，這一節補三件事，判讀方式同樣在跑之前寫死。
+第1~8節不動，5條準則仍是唯一的事先裁決。Round 3的審查提出三個缺口，這一節補三件事，判讀方式同樣在跑之前寫死。
 
 ### 9.1 第五個判定器E = A OR B
 
@@ -145,10 +145,10 @@ D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval aggregate --reports
 
 ```powershell
 # 本地toy：logical config疊toy_unseen_explicit.yaml(顯式清單換成widget/hole)，3-shot config疊toy_unseen.yaml
-D:\Program\envs\pytorch\python.exe -m src.engine.pipeline --config configs/unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml `
+python -m src.engine.pipeline --config configs/unseen_logical_dinov2_resampler_hires518_2stage_lora.yaml `
     --overlay configs/overlays/toy_tiny.yaml --overlay configs/overlays/toy_unseen_explicit.yaml ...
 # 已完成的run重算溫度校正(唯讀；沒有val_classify_logprobs.jsonl時只報test的T=1數字)
-D:\Program\envs\pytorch\python.exe -m src.engine.unseen_eval calibrate --run-dir <RUN_DIR> --out calibration.json
+python -m src.engine.unseen_eval calibrate --run-dir <RUN_DIR> --out calibration.json
 ```
 
 Colab notebook開`RUN_WAVE6_5=True`；`WAVE6_SEEDS`同樣套用到這2組。

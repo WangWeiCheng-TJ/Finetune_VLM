@@ -1,0 +1,40 @@
+{
+  "mmad_json": "~/.cache/huggingface/hub/datasets--jiang-cc--MMAD/snapshots/13e5c0e403fb9c9a09babfab20027bc03736fb97/mmad.json",
+  "results_root": "results",
+  "out_dir": "results/mvtec_ac_comparison",
+  "objects": ["bottle", "cable", "capsule", "carpet", "grid", "hazelnut", "leather", "metal_nut", "pill", "screw",
+              "tile", "transistor", "wood", "zipper"],
+  "expected_classify_n_all_objects": 302,
+  "runs": [
+    {"key": "native_zero", "session": "20261201-071440-full", "run_name": "baseline_native_vlm_zero__bf16"},
+    {"key": "native_lora_e5", "session": "w13l4-native-lora-e5", "run_name": "baseline_native_vlm_lora__bf16__epochs5"},
+    {"key": "stitch_224_frozen", "session": "w14l4-vl3b-2stage-frozen-e5", "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"},
+    {"key": "stitch_224_q36_lora", "session": "w14l4-vl3b-q36-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__q36"},
+    {"key": "stitch_518_lora", "session": "w13l4-vl3b-hires518-lora-e5", "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"}
+  ],
+  "per_object_runs": ["stitch_518_lora", "stitch_224_q36_lora"],
+  "per_object_velm": ["DDAD+GPT-4o", "PatchCore+GPT-4o"],
+  "velm_source": "Mokhtar et al., Detect, Classify, Act (VELM), CVPRW 2025, arXiv:2505.02626v1, Table 2 (MVTec-AC). Acc = macro accuracy, Eq. 1: per object, mean over anomaly classes of TP/(TP+FP+FN); good not in the class set; objects averaged with equal weight.",
+  "velm_table2": {
+    "Oracle+GPT-4o": {
+      "bottle": [85.5, 85.2, 80.4], "cable": [89.9, 83.4, 87.0], "capsule": [86.6, 87.9, 83.2], "carpet": [87.2, 86.8, 83.7],
+      "grid": [67.9, 58.7, 60.9], "hazelnut": [95.5, 94.6, 94.1], "leather": [88.7, 87.3, 86.3], "metal_nut": [93.0, 92.9, 91.2],
+      "pill": [83.3, 79.8, 80.3], "screw": [95.3, 80.5, 94.1], "tile": [90.6, 86.6, 88.5], "transistor": [92.0, 83.8, 86.7],
+      "wood": [97.1, 96.8, 96.2], "zipper": [77.0, 74.0, 72.1], "mean": [87.8, 84.2, 84.6]},
+    "DDAD+GPT-4o": {
+      "bottle": [86.7, 86.5, 86.7], "cable": [86.3, 79.9, 86.3], "capsule": [79.8, 80.2, 74.8], "carpet": [82.9, 82.4, 82.9],
+      "grid": [66.7, 57.7, 66.7], "hazelnut": [91.8, 91.2, 89.2], "leather": [86.3, 84.8, 83.3], "metal_nut": [90.4, 90.3, 90.4],
+      "pill": [79.2, 76.4, 75.3], "screw": [83.9, 69.9, 79.7], "tile": [89.7, 85.9, 87.4], "transistor": [89.0, 79.5, 81.4],
+      "wood": [88.2, 88.3, 84.8], "zipper": [75.6, 73.5, 70.3], "mean": [84.0, 80.3, 79.7]},
+    "PatchCore+GPT-4o": {
+      "bottle": [84.3, 82.9, 79.0], "cable": [86.3, 80.6, 82.4], "capsule": [69.7, 69.9, 62.0], "carpet": [82.1, 82.3, 77.1],
+      "grid": [63.4, 55.6, 56.8], "hazelnut": [95.5, 94.6, 94.1], "leather": [73.4, 72.5, 66.9], "metal_nut": [88.6, 88.4, 85.7],
+      "pill": [72.2, 70.4, 67.1], "screw": [66.4, 56.5, 56.0], "tile": [90.6, 88.0, 88.4], "transistor": [71.0, 64.9, 58.6],
+      "wood": [88.2, 89.1, 84.7], "zipper": [59.3, 57.8, 50.5], "mean": [78.1, 75.3, 72.1]},
+    "DDAD+GPT-4o-mini": {
+      "bottle": [74.7, 74.5, 66.3], "cable": [72.7, 56.1, 64.1], "capsule": [66.4, 66.4, 58.3], "carpet": [81.2, 80.5, 76.1],
+      "grid": [65.4, 59.8, 57.5], "hazelnut": [89.1, 87.8, 85.6], "leather": [89.5, 88.3, 87.3], "metal_nut": [77.2, 77.4, 71.4],
+      "pill": [59.7, 52.1, 52.0], "screw": [69.1, 65.6, 61.2], "tile": [77.8, 69.0, 72.7], "transistor": [78.0, 51.0, 62.7],
+      "wood": [85.3, 83.1, 80.9], "zipper": [73.3, 69.8, 67.4], "mean": [75.7, 70.1, 68.8]}
+  }
+}

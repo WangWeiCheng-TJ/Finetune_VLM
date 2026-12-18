@@ -1,0 +1,24 @@
+{
+  "out_dir": "results/layered_gate",
+  "split": "test",
+  "calibration_split": "val",
+  "fpr_budgets": [0.05, 0.10],
+  "stored_flag_budget": 0.10,
+  "detection_modes": ["vlm", "vlm_or_probe"],
+  "novelty_modes": ["off", "probe_disagreement"],
+  "scenarios": [
+    {"name": "defect 1%, 10% of defects new", "normal": 0.99, "seen_defect": 0.009, "unseen_defect": 0.001},
+    {"name": "defect 5%, 20% of defects new", "normal": 0.95, "seen_defect": 0.04, "unseen_defect": 0.01}
+  ],
+  "runs": [
+    {"key": "structural_frozen", "label": "frozen LM, structural hold-out",
+     "run_dir": "results/w14l4-vl3b-unseen-frozen-e5/unseen_dinov2_resampler_hires518_2stage_vl3b__bf16__epochs5",
+     "expected_test": {"normal": 83, "seen_defect": 174, "unseen_defect": 256}},
+    {"key": "structural_lora", "label": "+ LoRA, structural hold-out",
+     "run_dir": "results/w14l4-vl3b-unseen-lora-e5/unseen_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5",
+     "expected_test": {"normal": 83, "seen_defect": 174, "unseen_defect": 256}},
+    {"key": "logical_lora", "label": "+ LoRA, logical hold-out",
+     "run_dir": "results/w14l4-vl3b-unseen-logical-e5/unseen_logical_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5",
+     "expected_test": null}
+  ]
+}

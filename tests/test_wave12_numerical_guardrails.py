@@ -1,5 +1,4 @@
-"""Wave 12: numerical-stability and correctness guardrails from the fp16 / engineering audit
-(``.staging/wave10_review/codebase_fp16_and_engineering_audit.md``, patches P1, P4-P8).
+"""Wave 12: numerical-stability and correctness guardrails from the fp16 / engineering audit (patches P1, P4-P8).
 
 (a) P5: ``mcnemar_exact`` in log space matches an exact rational reference to < 1e-12 relative for every b + c < 50,
     and b + c >= 1024 (600 / 700, 1300 discordant pairs) no longer raises ``OverflowError``, also through
@@ -151,8 +150,9 @@ def test_error_forensics_paired_mcnemar_runs_on_a_fab_sized_test_set():
 # ---------------------------------------------------------------- (b) P1: configurable GradScaler
 
 def test_every_existing_config_keeps_its_pre_wave12_hash():
-    names = sorted(p.name for p in CONFIGS.glob("*.yaml"))
-    assert names == sorted(HASHES_BEFORE_WAVE12)
+    # every pre-Wave-12 config still exists with its hash; configs added in Waves 13-15 are new and not pinned here
+    names = sorted(HASHES_BEFORE_WAVE12)
+    assert set(names) <= {p.name for p in CONFIGS.glob("*.yaml")}
     for name in names:
         cfg = load_config(CONFIGS / name)
         assert config_sha256(cfg) == HASHES_BEFORE_WAVE12[name], name

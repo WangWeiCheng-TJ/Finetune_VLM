@@ -237,6 +237,22 @@ class NativeVLMScorer:
         return out
 
     @torch.no_grad()
+    def answer_nll(self, samples: list[dict], visual_override: str | None = None) -> dict[str, float]:
+        """Mean per-token NLL of each sample's ``answer`` (teacher forcing), on the loss positions of the Wave 7
+        trainer (``native_trainer.encode_native_sample`` / ``answer_nll``), like ``StitchedScorer.answer_nll``."""
+        if visual_override is not None:
+            raise ValueError("visual_override is not supported for the native VLM baseline")
+        from src.engine import native_trainer  # lazy: native_trainer imports native_messages from this module
+
+        out = {}
+        for s in samples:
+            inputs, n_prompt = native_trainer.encode_native_sample(self.processor, self.image_root, self.system, s,
+                                                                   self.model.device)
+            nll, count = native_trainer.answer_nll(self.model, inputs, n_prompt)
+            out[s["sample_id"]] = float(nll) / count
+        return out
+
+    @torch.no_grad()
     def generate(self, samples: list[dict]) -> dict[str, str]:
         """Pure greedy captions; stop/pad tokens come from the checkpoint, nothing else does."""
         from src.models.stitched_vlm import greedy_config

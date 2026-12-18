@@ -41,6 +41,22 @@ LOG_TAIL_CHARS = 3000
 TOY_OVERLAY = "configs/overlays/toy_tiny.yaml"
 TOY_UNSEEN_OVERLAY = "configs/overlays/toy_unseen.yaml"
 TOY_UNSEEN_EXPLICIT_OVERLAY = "configs/overlays/toy_unseen_explicit.yaml"
+WAVE13_CONFIGS = (
+    "configs/stitch_dinov2_resampler_2stage_vl3b.yaml",
+    "configs/stitch_dinov2_resampler_2stage_lora_vl3b.yaml",
+    "configs/stitch_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
+    "configs/baseline_qwen25_vl_linear_probe.yaml",
+)
+WAVE14_CONFIGS = (
+    "configs/stitch_dinov2_mlp_vl3b.yaml",
+    "configs/stitch_dinov2_resampler_vl3b.yaml",
+    "configs/stitch_dinov2_resampler_lora_vl3b.yaml",
+    "configs/stitch_dinov2_pixelshuffle_2stage_lora_vl3b.yaml",
+    "configs/unseen_dinov2_resampler_hires518_2stage_vl3b.yaml",
+    "configs/unseen_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
+    "configs/unseen_logical_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
+    "configs/fewshot3_dinov2_resampler_hires518_2stage_lora_vl3b.yaml",
+)
 
 
 def _now_iso() -> str:

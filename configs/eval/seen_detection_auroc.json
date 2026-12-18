@@ -1,0 +1,23 @@
+{
+  "data_dir": "data",
+  "reference_config": "configs/baseline_dinov2_linear_probe.yaml",
+  "expected_split_seed": 0,
+  "expected_split_sizes": {"train": 1065, "val": 302, "test": 302},
+  "results_root": "results",
+  "out_dir": "results/seen_detection_auroc",
+  "dinov2_image_sizes": [224, 518],
+  "knn_batch_size": 16,
+  "feature_batch_size": 32,
+  "knn_threshold_rule": "global threshold maximising val balanced accuracy, applied once to test",
+  "hard_label_probes": [
+    {"key": "qwen25vl_probe_448", "label": "Qwen2.5-VL-3B vision ridge probe (448 px, mean+max)",
+     "session": "w13l4-qwen-probe", "run_name": "baseline_qwen25_vl_linear_probe__bf16"}
+  ],
+  "vlm_runs": [
+    {"key": "native_zero", "session": "20261201-071440-full", "run_name": "baseline_native_vlm_zero__bf16"},
+    {"key": "native_lora_e5", "session": "w13l4-native-lora-e5", "run_name": "baseline_native_vlm_lora__bf16__epochs5"},
+    {"key": "stitch_224_frozen", "session": "w14l4-vl3b-2stage-frozen-e5", "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"},
+    {"key": "stitch_224_q36_lora", "session": "w14l4-vl3b-q36-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__q36"},
+    {"key": "stitch_518_lora", "session": "w13l4-vl3b-hires518-lora-e5", "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"}
+  ]
+}

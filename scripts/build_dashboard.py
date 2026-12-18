@@ -4,7 +4,7 @@
         [--case-rag results/all_21_runs_comparison/case_rag_suite.json]
         [--forensics results/all_21_runs_comparison/error_forensics.json]
         [--unseen-glob "results/20261207-*/**/unseen_report.json"] [--results-root results]
-        [--charts-dir results/all_21_runs_comparison] [--out results/all_21_runs_comparison/tsmc_vlm_dashboard.html]
+        [--charts-dir results/all_21_runs_comparison] [--out results/all_21_runs_comparison/vlm_dashboard.html]
 
 Inputs: ``comparison_report.json`` (leaderboard), ``case_rag_suite.json`` (Wave 9), ``error_forensics.json``
 (Wave 10), the held-out ``unseen_report.json`` files, every leaderboard run's ``run_manifest.json`` (GPU name from
@@ -568,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--unseen-glob", default="results/20261207-*/**/unseen_report.json")
     ap.add_argument("--results-root", default="results")
     ap.add_argument("--charts-dir", default=base)
-    ap.add_argument("--out", default=f"{base}/tsmc_vlm_dashboard.html")
+    ap.add_argument("--out", default=f"{base}/vlm_dashboard.html")
     args = ap.parse_args(argv)
     paths = glob.glob(args.unseen_glob, recursive=True)
     res = build_dashboard(args.comparison, args.case_rag, args.forensics, paths, args.results_root, args.charts_dir,

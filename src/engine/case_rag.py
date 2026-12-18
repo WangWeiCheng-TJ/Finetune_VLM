@@ -5,7 +5,7 @@
         [--mode text_only | visual_grounded | compare] [--visual-source probe | knn] [--features <NPZ>]
         [--min-visual-sim <COS>] [--visual-k 5]
 
-The production idea agreed in Round 3 of ``docs/tsmc_vlm_debate_report.md``: the VLM never states a root cause on
+The production idea: the VLM never states a root cause on
 its own. It only fills a fixed schema whose words come from a controlled vocabulary (``eval.keywords`` of the run's
 config: location and morphology words); the schema is matched against labelled historical defect cases, and when no
 case supports it the answer is a refusal that routes the image to manual review.

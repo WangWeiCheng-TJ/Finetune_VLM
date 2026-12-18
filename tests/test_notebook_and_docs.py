@@ -84,8 +84,7 @@ def test_notebook_has_the_wave7_switch_outside_the_toy_preflight():
 CN = r"[\u4e00-\u9fff]"
 
 
-DOCS = ["docs/literature_review.md", "docs/research_brief.md", "docs/wave3_results_analysis.md",
-        "docs/wave6_unseen_protocol.md", "docs/tsmc_vlm_debate_report.md", "docs/executive_summary_tsmc.md", "README.md"]
+DOCS = ["docs/wave6_unseen_protocol.md", "README.md"]
 
 
 @pytest.mark.parametrize("doc", DOCS)

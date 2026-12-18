@@ -82,6 +82,9 @@ def test_pack_list_check_flags_unpacked_imports_configs_and_unreachable_configs(
     assert any("colab/pull.py: names configs/ghost.yaml" in p for p in problems)
     assert any("configs/stitch_dinov2_resampler.yaml: not reachable" in p for p in problems)
     assert len(problems) == 3
+    write(repo / "scripts" / "run_wave_colab.sh", "train_step w configs/stitch_dinov2_resampler.yaml bf16.yaml\n")
+    problems = vr.check_pack_list(repo)["problems"]  # a wave launcher in scripts/ also makes a config reachable
+    assert not any("not reachable" in p for p in problems) and len(problems) == 2
     (repo / "requirements.txt").unlink()
     res = vr.check_pack_list(repo)
     assert not res["passed"] and "requirements.txt" in res["problems"][0]
