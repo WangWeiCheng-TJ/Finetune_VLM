@@ -30,3 +30,15 @@ identifiers:
   - type: doi
     value: 10.5281/zenodo.25393651
     description: "Zenodo archive of the tagged release"
+preferred-citation:
+  type: generic
+  title: "How Far Does Replacing the Visual Front-End Take a VLM? A Case Study in Industrial Defect Inspection"
+  authors:
+    - family-names: Wang
+      given-names: Wei-Cheng
+  year: 2026
+  publisher:
+    name: Zenodo
+  doi: 10.5281/zenodo.25393651
+  url: "https://doi.org/10.5281/zenodo.25393651"
+  notes: Preprint
