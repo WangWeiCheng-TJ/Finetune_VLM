@@ -25,10 +25,8 @@ keywords:
   - LoRA
   - MMAD
   - MVTec AD
-# TODO: after the first GitHub release, Zenodo mints a DOI. Replace the placeholder below with the real
-# concept DOI (or the version DOI), uncomment the two lines, and delete this note. Do not publish a fake DOI.
-# doi: 10.5281/zenodo.XXXXXXX
-# identifiers:
-#   - type: doi
-#     value: 10.5281/zenodo.XXXXXXX
-#     description: "Zenodo archive of the tagged release"
+doi: 10.5281/zenodo.25393651
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25393651
+    description: "Zenodo archive of the tagged release"

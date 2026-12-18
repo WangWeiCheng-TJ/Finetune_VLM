@@ -2,6 +2,8 @@
 
 Wei-Cheng Wang
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25393651.svg)](https://doi.org/10.5281/zenodo.25393651)
+
 General-purpose vision-language models (VLMs) often underperform on industrial inspection, and fine-tuning the whole model does not show which part is to blame. We propose an isolate-replace-align protocol. It tests the language model (LM) and the visual front-end separately, replaces the part that limits the task and aligns the new front-end to the same LM. We apply it to Qwen2.5-VL-3B on the DS-MVTec subset of MMAD (15 objects, 86 *category/defect* labels).
 
 ![Isolate-replace-align protocol](docs/figures/overview.jpg)
