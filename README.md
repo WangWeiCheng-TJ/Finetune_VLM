@@ -61,7 +61,7 @@ Every run records its config, checkpoint hashes, git commit and expected against
 
 ## Data and license
 
-The experiments use the DS-MVTec subset of [MMAD](https://github.com/jam-cc/MMAD), built on MVTec AD, which is distributed under CC BY-NC-SA 4.0. Derived data and model checkpoints follow the same non-commercial license. The code is released under the MIT license (`LICENSE`).
+The experiments use the DS-MVTec subset of [MMAD](https://github.com/jam-cc/MMAD), built on MVTec AD, which is distributed under CC BY-NC-SA 4.0. Derived data and model checkpoints follow the same non-commercial license. The code is released under the MITNC-1.0 license (`LICENSE`).
 
 ## Citation
 

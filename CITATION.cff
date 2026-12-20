@@ -13,7 +13,7 @@ authors:
   - family-names: Wang
     given-names: Wei-Cheng
 repository-code: "https://github.com/WangWeiCheng-TJ/Finetune_VLM"
-license: MIT
+license-url: "https://github.com/WangWeiCheng-TJ/Finetune_VLM/blob/release/v1.0.0/LICENSE"
 version: "1.0.0"
 date-released: "2026-12-19"
 keywords:
