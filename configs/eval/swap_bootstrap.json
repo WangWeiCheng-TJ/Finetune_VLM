@@ -1,0 +1,26 @@
+{
+  "results_root": "results",
+  "out_dir": "results/swap_bootstrap",
+  "label_free_report": ["results/label_free_and_cosine/label_free_and_cosine_report.json",
+                        "results/label_free_pixshuf/label_free_and_cosine_report.json"],
+  "swap_array": "swap_delta_different_label",
+  "expected_n_samples": 503,
+  "expected_n_images": 96,
+  "n_boot": 2000,
+  "seed": 0,
+  "ci": [2.5, 97.5],
+  "gate_threshold": 0.5,
+  "runs": [
+    {"key": "mlp256", "session": "w14l4-vl3b-mlp-e5", "run_name": "stitch_dinov2_mlp_vl3b__bf16__epochs5"},
+    {"key": "resampler64", "session": "w14l4-vl3b-resampler-e5", "run_name": "stitch_dinov2_resampler_vl3b__bf16__epochs5"},
+    {"key": "resampler64_lora", "session": "w14l4-vl3b-resampler-lora-e5", "run_name": "stitch_dinov2_resampler_lora_vl3b__bf16__epochs5"},
+    {"key": "twostage_frozen", "session": "w14l4-vl3b-2stage-frozen-e5", "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"},
+    {"key": "twostage_lora", "session": "w13l4-vl3b-2stage-lora-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5"},
+    {"key": "hires518_lora", "session": "w13l4-vl3b-hires518-lora-e5", "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"},
+    {"key": "s1_infonce", "session": "w13l4-vl3b-s1-infonce-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_infonce_only__epochs5"},
+    {"key": "s1_ce", "session": "w13l4-vl3b-s1-ce-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_ce_only__epochs5"},
+    {"key": "q36", "session": "w14l4-vl3b-q36-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__q36"},
+    {"key": "q144", "session": "w14l4-vl3b-q144-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5__q144"},
+    {"key": "pixshuf_lora", "session": "w14l4-vl3b-pixshuf-2stage-lora-e5", "run_name": "stitch_dinov2_pixelshuffle_2stage_lora_vl3b__bf16__epochs5"}
+  ]
+}

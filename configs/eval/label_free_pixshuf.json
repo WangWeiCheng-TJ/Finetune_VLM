@@ -1,0 +1,13 @@
+{
+  "out_dir": "results/label_free_pixshuf",
+  "runs": [
+    {
+      "key": "pixshuf",
+      "label": "Pixel-shuffle 64 tokens + LoRA",
+      "session": "w14l4-vl3b-pixshuf-2stage-lora-e5",
+      "run_name": "stitch_dinov2_pixelshuffle_2stage_lora_vl3b__bf16__epochs5",
+      "required": true
+    }
+  ],
+  "native_runs": []
+}

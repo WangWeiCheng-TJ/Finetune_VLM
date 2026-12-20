@@ -1,0 +1,3 @@
+projector:
+  resampler:
+    num_queries: 144

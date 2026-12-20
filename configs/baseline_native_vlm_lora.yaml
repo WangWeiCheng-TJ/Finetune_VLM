@@ -1,0 +1,85 @@
+# Wave 7：原生Qwen2.5-VL-3B + LoRA的公平對照組。與baseline_native_vlm_zero.yaml只差native_vlm.lora與train：
+# 同一份資料、同一個group切分(split.seed=0)、同一組caption + classify + MCQ樣本與prompt，訓練預算與stitch run相同
+# (2 epochs、有效batch 4 x 4 = 16、cosine、val answer NLL選epoch)。只在語言端的q_proj/v_proj加r=8低秩分支；
+# vision tower、merger、base LLM全部凍結，訓練前後逐tensor SHA256比對(src/engine/native_trainer.py)。
+# Qwen2.5-VL以14px patch、2x2合併為1個token；min_pixels=max_pixels=448*448讓每張圖約256個視覺token，與zero-shot基線相同。
+
+run:
+  name: baseline_native_vlm_lora
+  kind: native_vlm
+  backend: hf
+  seed: 0
+  sanity: none
+  deviated_from: null
+
+data:
+  source: mmad
+  hf_repo_id: jiang-cc/MMAD
+  hf_revision: 13e5c0e403fb9c9a09babfab20027bc03736fb97  # MMAD main on 2026-12-01
+  annotation_file: mmad.json
+  annotation_sha256: c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143
+  subset: DS-MVTec
+  archive_file: DS-MVTec.zip
+  archive_sha256: 1b0ff7b548021e977a755b02167c069dc03e701718d4436e635071f7e1f899f3
+  categories: [bottle, cable, capsule, carpet, grid, hazelnut, leather, metal_nut, pill, screw, tile, toothbrush,
+               transistor, wood, zipper]
+  max_images_per_label: null
+  selection_seed: 0
+  caption_source: ds_captions_xlsx
+  caption_file: DS-MVTec/captions.xlsx
+  normal_caption: "No defect is visible on the object."
+  tasks: [caption, classify, mcq]
+  mcq_types: [Anomaly Detection, Defect Classification, Defect Localization, Defect Description]
+
+split:
+  group_key: source_image
+  ratios: {train: 0.6, val: 0.2, test: 0.2}
+  seed: 0
+  k_shot: null
+
+native_vlm:
+  model_id: Qwen/Qwen2.5-VL-3B-Instruct
+  revision: main
+  dtype: float16
+  min_pixels: 200704
+  max_pixels: 200704
+  attn_implementation: sdpa
+  lora:                      # 結構與stitch config的llm.lora相同；Qwen2.5-VL-3B語言端36層 x 2 = 72個Linear
+    rank: 8
+    alpha: 16.0              # 低秩更新乘alpha / rank = 2
+    dropout: 0.05            # 只作用在LoRA分支的輸入
+    target_modules: [q_proj, v_proj]
+    lr: 1.0e-4               # 唯一的參數組；train.lr必須與它相同
+
+prompt:
+  system: "You are an industrial visual inspection assistant."
+  caption_question: "Describe the defect in this image. If there is no defect, say so."
+  classify_question: "Which defect type does this image show?\n{options}\nAnswer with the option letter only."
+  mcq_question: "{question}\n{options}\nAnswer with the option letter only."
+  option_format: "{letter}. {text}"
+
+train:                       # 與stitch run相同的預算；T4用fp16 + GradScaler，L4/A100由bf16 overlay改bf16
+  epochs: 2
+  batch_size: 4              # 一個micro-batch 4個樣本(逐樣本forward，loss以4個樣本的答案token平均)
+  grad_accum: 4              # 有效batch 16
+  lr: 1.0e-4
+  weight_decay: 0.0
+  warmup_ratio: 0.03
+  scheduler: cosine
+  grad_clip: 1.0
+  precision: fp16
+  max_overflow_skips: 50
+  select_by: val_loss
+  log_every: 20
+
+eval:
+  split: test
+  batch_size: 8
+  gen_batch_size: 8
+  caption_max_new_tokens: 96
+  keywords:
+    location: [top, bottom, left, right, upper, lower, center, centre, middle, edge, corner, side, inner, outer,
+               front, back, head, neck, tip, rim, border, interior, surface]
+    morphology: [broken, break, breakage, crack, scratch, hole, cut, bent, poke, squeeze, squeezed, contamination,
+                 color, glue, oil, rough, thread, misplaced, missing, flip, liquid, print, imprint, split, damaged,
+                 manipulated, stroke, frayed]

@@ -1,0 +1,257 @@
+{
+  "out_dir": "docs/figures/task_scatter",
+  "values_out": "results/task_scatter/task_scatter_values.json",
+  "sources": {
+    "w13": "results/wave13_frozen_e5_summary/wave13_report.json",
+    "reasoning": "results/wave13_frozen_e5_summary/reasoning_report.json",
+    "prf": "results/defect_presence_prf/task_scatter_runs.json"
+  },
+  "expected": {
+    "n_images": 302,
+    "n_mcq": 946,
+    "n_caption": 302,
+    "n_type_scored": 213
+  },
+  "chance": {
+    "reference_run_dir": "results/20261201-071440-full/baseline_native_vlm_zero__bf16",
+    "type_acc_exclude_categories": [
+      "toothbrush"
+    ],
+    "caption_random_permutations": 200,
+    "caption_random_seed": 0
+  },
+  "runs": {
+    "native_zero": {
+      "label": "Native zero-shot",
+      "family": "native",
+      "lm": "frozen",
+      "res": 448,
+      "run_name": "baseline_native_vlm_zero__bf16"
+    },
+    "native_lora_e5": {
+      "label": "Native + LoRA",
+      "family": "native",
+      "lm": "lora",
+      "res": 448,
+      "run_name": "baseline_native_vlm_lora__bf16__epochs5"
+    },
+    "stitch_vl3b_frozen": {
+      "label": "DINOv2 224, frozen LM",
+      "family": "dinov2",
+      "lm": "frozen",
+      "res": 224,
+      "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"
+    },
+    "stitch_vl3b_lora_e5": {
+      "label": "DINOv2 224 + LoRA",
+      "family": "dinov2",
+      "lm": "lora",
+      "res": 224,
+      "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5"
+    },
+    "run5_hires518": {
+      "label": "DINOv2 518 + LoRA",
+      "family": "dinov2",
+      "lm": "lora",
+      "res": 518,
+      "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"
+    }
+  },
+  "steps": [
+    {
+      "title": "Native VLM (zero-shot)",
+      "new": [
+        "native_zero"
+      ],
+      "keep": [],
+      "grey": [],
+      "arrows": [],
+      "name": "native_vlm"
+    },
+    {
+      "title": "Adapt LM (LoRA on the native VLM)",
+      "new": [
+        "native_lora_e5"
+      ],
+      "keep": [
+        "native_zero"
+      ],
+      "grey": [],
+      "arrows": [],
+      "name": "adapt_lm"
+    },
+    {
+      "title": "Swap vision front-end (DINOv2 + projector, same LM)",
+      "new": [
+        "stitch_vl3b_frozen",
+        "stitch_vl3b_lora_e5",
+        "run5_hires518"
+      ],
+      "keep": [
+        "native_zero",
+        "native_lora_e5"
+      ],
+      "grey": [],
+      "arrows": [],
+      "name": "swap_vision"
+    }
+  ],
+  "sheet_grid": [
+    2,
+    2
+  ],
+  "figures": {
+    "presence": {
+      "title": "Defect presence",
+      "x": {
+        "source": "prf",
+        "path": [
+          "mcq",
+          "balanced_accuracy"
+        ],
+        "label": "MCQ Anomaly Detection balanced acc (Yes / No)",
+        "sheet_label": "MCQ balanced acc (Yes / No)"
+      },
+      "y": {
+        "source": "prf",
+        "path": [
+          "binary",
+          "balanced_accuracy"
+        ],
+        "label": "Binary readout balanced acc (answer `good` or a defect)",
+        "sheet_label": "Binary balanced acc"
+      },
+      "xlim": [
+        0.45,
+        1.0
+      ],
+      "ylim": [
+        0.45,
+        1.0
+      ],
+      "chance": {
+        "kind": "lines",
+        "x": "balanced_random",
+        "y": "balanced_random"
+      }
+    },
+    "type": {
+      "title": "Defect type",
+      "x": {
+        "source": "w13",
+        "path": [
+          "mcq",
+          "accuracy_by_type",
+          "Defect Classification"
+        ],
+        "label": "MCQ Defect Classification (4 options)",
+        "sheet_label": "MCQ Classification acc"
+      },
+      "y": {
+        "source": "w13",
+        "path": [
+          "identification",
+          "type_acc"
+        ],
+        "label": "Type acc (name the defect, open choice)",
+        "sheet_label": "type acc (open choice)"
+      },
+      "xlim": [
+        0.2,
+        1.0
+      ],
+      "ylim": [
+        0.12,
+        0.85
+      ],
+      "chance": {
+        "kind": "lines",
+        "x": "mcq_uniform:Defect Classification",
+        "y": "type_acc_uniform"
+      }
+    },
+    "location": {
+      "title": "Reasoning: location",
+      "x": {
+        "source": "reasoning",
+        "path": [
+          "mcq",
+          "accuracy_by_type",
+          "Defect Localization"
+        ],
+        "label": "MCQ Defect Localization (4 options)",
+        "sheet_label": "MCQ Localization acc"
+      },
+      "y": {
+        "source": "reasoning",
+        "path": [
+          "caption",
+          "keywords_location",
+          "recall"
+        ],
+        "label": "Caption location-keyword recall",
+        "sheet_label": "Caption location recall"
+      },
+      "xlim": [
+        0.2,
+        1.0
+      ],
+      "ylim": [
+        0.0,
+        0.72
+      ],
+      "chance": {
+        "kind": "lines",
+        "x": "mcq_uniform:Defect Localization",
+        "y": "caption_random:location",
+        "y_note": "caption of a random other image"
+      }
+    },
+    "description": {
+      "title": "Reasoning: appearance",
+      "x": {
+        "source": "reasoning",
+        "path": [
+          "mcq",
+          "accuracy_by_type",
+          "Defect Description"
+        ],
+        "label": "MCQ Defect Description (4 options)",
+        "sheet_label": "MCQ Description acc"
+      },
+      "y": {
+        "source": "reasoning",
+        "path": [
+          "caption",
+          "keywords_morphology",
+          "recall"
+        ],
+        "label": "Caption morphology-keyword recall",
+        "sheet_label": "Caption morphology recall"
+      },
+      "xlim": [
+        0.2,
+        1.0
+      ],
+      "ylim": [
+        0.0,
+        0.85
+      ],
+      "chance": {
+        "kind": "lines",
+        "x": "mcq_uniform:Defect Description",
+        "y": "caption_random:morphology",
+        "y_note": "caption of a random other image"
+      }
+    }
+  },
+  "sheet_legend": "bottom",
+  "sheet_suptitle": false,
+  "sheet_panel_inch": 1.72,
+  "sheet_font_scale": 0.7,
+  "sheet_label_wrap": 28,
+  "sheet_short_labels": true,
+  "sheet_gap_inch": 0.5,
+  "sheet_row_gap_inch": 0.62,
+  "sheet_legend_ncol": 3
+}

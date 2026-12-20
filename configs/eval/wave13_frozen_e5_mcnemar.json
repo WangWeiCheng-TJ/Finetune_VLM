@@ -1,0 +1,67 @@
+{
+  "out_dir": "results/wave13_frozen_e5_summary",
+  "runs": [
+    {
+      "key": "native_zero",
+      "label": "Native VL-3B zero-shot",
+      "run_name": "baseline_native_vlm_zero__bf16",
+      "session": "20261201-071440-full",
+      "required": true
+    },
+    {
+      "key": "native_lora_e5",
+      "label": "Native VL-3B + LoRA 5ep",
+      "run_name": "baseline_native_vlm_lora__bf16__epochs5",
+      "session": "w13l4-native-lora-e5",
+      "required": true
+    },
+    {
+      "key": "qwen_probe",
+      "label": "Qwen2.5-VL ViT ridge probe",
+      "source": "probe",
+      "run_name": "baseline_qwen25_vl_linear_probe__bf16",
+      "session": "w13l4-qwen-probe",
+      "required": true
+    },
+    {
+      "key": "stitch_vl3b_frozen",
+      "label": "Stitch VL-3B frozen 5ep",
+      "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5",
+      "session": "w14l4-vl3b-2stage-frozen-e5",
+      "required": true
+    },
+    {
+      "key": "stitch_vl3b_lora_e5",
+      "label": "Stitch VL-3B + LoRA 5ep",
+      "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5",
+      "session": "w13l4-vl3b-2stage-lora-e5",
+      "required": true
+    },
+    {
+      "key": "dinov2_inrun_probe",
+      "label": "DINOv2 in-run ridge probe",
+      "source": "probe",
+      "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5",
+      "session": "w14l4-vl3b-2stage-frozen-e5",
+      "required": false
+    },
+    {
+      "key": "run5_hires518",
+      "label": "Run 5: 518px + VL-3B + LoRA 5ep",
+      "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5",
+      "required": false
+    },
+    {
+      "key": "run6_stage1_infonce",
+      "label": "Run 6: Stage 1 InfoNCE-only",
+      "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_infonce_only__epochs5",
+      "required": false
+    },
+    {
+      "key": "run7_stage1_ce",
+      "label": "Run 7: Stage 1 CE-only",
+      "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__stage1_ce_only__epochs5",
+      "required": false
+    }
+  ]
+}

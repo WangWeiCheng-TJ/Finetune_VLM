@@ -1,0 +1,170 @@
+{
+  "mmad_json": "~/.cache/huggingface/hub/datasets--jiang-cc--MMAD/snapshots/13e5c0e403fb9c9a09babfab20027bc03736fb97/mmad.json",
+  "results_root": "results",
+  "out_dir": "results/published_mvtec_comparison",
+  "run_list_source": "configs/eval/task_scatter_iccv.json",
+  "runs": [
+    {"key": "native_zero", "label": "Native zero-shot", "source": "predictions",
+     "session": "20261201-071440-full", "run_name": "baseline_native_vlm_zero__bf16"},
+    {"key": "native_lora_e5", "label": "Native + LoRA", "source": "predictions",
+     "session": "w13l4-native-lora-e5", "run_name": "baseline_native_vlm_lora__bf16__epochs5"},
+    {"key": "stitch_vl3b_frozen", "label": "DINOv2 224, frozen LM", "source": "predictions",
+     "session": "w14l4-vl3b-2stage-frozen-e5", "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"},
+    {"key": "stitch_vl3b_lora_e5", "label": "DINOv2 224 + LoRA", "source": "predictions",
+     "session": "w13l4-vl3b-2stage-lora-e5", "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5"},
+    {"key": "run5_hires518", "label": "DINOv2 518 + LoRA", "source": "predictions",
+     "session": "w13l4-vl3b-hires518-lora-e5",
+     "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"},
+    {"key": "qwen_probe", "label": "Native ViT ridge probe", "source": "probe",
+     "session": "w13l4-qwen-probe", "run_name": "baseline_qwen25_vl_linear_probe__bf16"},
+    {"key": "dinov2_inrun_probe", "label": "DINOv2 224 ridge probe", "source": "probe",
+     "session": "w14l4-vl3b-2stage-frozen-e5", "run_name": "stitch_dinov2_resampler_2stage_vl3b__bf16__epochs5"},
+    {"key": "dinov2_518_probe", "label": "DINOv2 518 ridge probe", "source": "probe",
+     "session": "w13l4-vl3b-hires518-lora-e5",
+     "run_name": "stitch_dinov2_resampler_hires518_2stage_lora_vl3b__bf16__epochs5"}
+  ],
+  "objects_14": ["bottle", "cable", "capsule", "carpet", "grid", "hazelnut", "leather", "metal_nut", "pill", "screw",
+                 "tile", "transistor", "wood", "zipper"],
+  "objects_15_extra": ["toothbrush"],
+  "mcq_types": ["Anomaly Detection", "Defect Classification", "Defect Localization", "Defect Description"],
+  "expected": {
+    "n_images": 302,
+    "n_mcq": 946,
+    "n_mcq_by_type": {"Anomaly Detection": 302, "Defect Classification": 215, "Defect Localization": 212,
+                      "Defect Description": 217},
+    "n_defective": 219,
+    "a_images": {"14": {"all_class": 294, "defective_only": 213}, "15": {"all_class": 302, "defective_only": 219}},
+    "type_acc_n_scored": 213
+  },
+  "self_check": {
+    "tolerance": 1e-9,
+    "prf": "results/defect_presence_prf/task_scatter_runs.json",
+    "w13": "results/wave13_frozen_e5_summary/wave13_report.json",
+    "mvtec_ac": "results/mvtec_ac_comparison/mvtec_ac_comparison.json",
+    "spot": [
+      {"run": "run5_hires518", "what": "mcq_by_type.Anomaly Detection", "value": 0.974, "tol": 0.0005},
+      {"run": "run5_hires518", "what": "type_acc", "value": 0.770, "tol": 0.0005}
+    ]
+  },
+  "metric_selection": {
+    "B": {
+      "metric": "accuracy",
+      "also_reported": ["balanced_accuracy"],
+      "readouts": ["mcq", "binary"],
+      "note": "AD-FM reports 'binary classification accuracy'; plain vs. balanced is not stated, so both are listed."
+    },
+    "C": {
+      "f1": "defective.f1",
+      "f1_assumption": "positive = defective (binary F1), the anomaly-detection convention; OmniAD does not state binary vs. macro F1",
+      "accuracy": "accuracy",
+      "also_reported": ["macro_f1"],
+      "readouts": ["mcq", "binary"]
+    },
+    "D": {
+      "metric": "MCQ accuracy per question type",
+      "types": {"AD": "Anomaly Detection", "DC": "Defect Classification", "DL": "Defect Localization",
+                "DD": "Defect Description"},
+      "average_over": ["AD", "DC", "DL", "DD"],
+      "note": "We have no Defect Analysis (DA) questions; our average is over 4 types. Published rows show both the 4-type and the 5-type mean."
+    }
+  },
+  "published": {
+    "A": {
+      "source": {"arxiv": "2505.02626", "version": "v1", "table": "Table 1", "column": "MVTec-AD: Acc / F1 / Kappa"},
+      "paper": "Mokhtar et al., Detect, Classify, Act (VELM), CVPRW 2025",
+      "metric_note": "Acc = VELM macro accuracy (Eq. 1, mean over anomaly classes of TP/(TP+FP+FN)); Table 1 caption only says 'Acc = Accuracy'.",
+      "rows": [
+        {"system": "VELM", "acc": 81.4, "f1": 78.0, "kappa": 76.8},
+        {"system": "Echo", "shot": "retrieved", "acc": 72.9, "f1": null, "kappa": null, "metric_note": "different metric: MMAD 4-option Defect Classification accuracy"},
+        {"system": "MCAD", "acc": 76.4, "f1": null, "kappa": null, "metric_note": "metric not stated in original paper"}
+      ],
+      "caveats": [
+        "VELM Table 1 does not say which vision expert produced the VELM row; Sec. 3.1 says DDAD is used 'for our experiments' in general.",
+        "Table 1 does not say whether the four `combined` classes or the toothbrush category are included (both are removed only in the MVTec-AC refinement, Sec. 3.3.1). We therefore list a 14-object and a 15-object (with toothbrush) version.",
+        "VELM's abstract states 80.4% classification accuracy on MVTec-AD; Table 1 and Sec. 4.2.1 state 81.4%. The table value is used.",
+        "Echo (72.9, retrieval-guided) is Echo's 4-option MMAD Defect Classification accuracy rather than VELM's per-type macro-acc; MCAD's (76.4) metric is not stated in the original paper.",
+        "VELM is zero-shot (vision expert + GPT-4o); every row of ours except native_zero is trained on DS-MVTec train (fine-tuned, or a ridge probe on frozen features). Our test set is the 302-image DS-MVTec held-out split, not the full MVTec-AD test set.",
+        "DS-MVTec keeps the original MVTec-AD labels, including `combined`."
+      ]
+    },
+    "B": {
+      "source": {"arxiv": "2508.04175", "version": "v2", "table": "Table 1", "column": "MVTec"},
+      "paper": "AD-FM",
+      "metric_note": "Table 1 caption: 'Binary classification accuracy (%) for multi-domain anomaly detection.'",
+      "rows": [
+        {"system": "AD-FM", "size": "7B", "acc": 90.72},
+        {"system": "Qwen2.5-VL", "size": "7B", "acc": 62.03},
+        {"system": "InternVL3", "size": "8B", "acc": 78.53},
+        {"system": "InternVL3", "size": "38B", "acc": 78.12},
+        {"system": "InternVL2", "size": "76B", "acc": 79.42},
+        {"system": "LLaVA-NeXT", "size": "34B", "acc": 72.44},
+        {"system": "GPT-4.1", "size": null, "acc": 78.83}
+      ],
+      "caveats": [
+        "Their test set is the remaining 80% of each dataset after a 20% training draw 'uniformly sampled across object categories'; no seed is given.",
+        "How the binary prediction is parsed from the model output is not stated.",
+        "Whether accuracy is plain or balanced is not stated; we list both.",
+        "Our test set is the 302-image DS-MVTec held-out split (219 defective / 83 normal)."
+      ]
+    },
+    "C": {
+      "source": {"arxiv": "2505.22039", "version": "v3", "table": "Table 4", "column": "MVTec-AD (F1, Acc), 0-shot and 1-shot"},
+      "paper": "OmniAD",
+      "metric_note": "Table 4 caption: 'Comparison of image-level anomaly detection performance in both 0-shot and 1-shot settings. Detection results are report as (F1-score, Acc).'",
+      "rows": [
+        {"system": "OmniAD", "shot0": [97.6, 96.5], "shot1": [97.2, 96.0]},
+        {"system": "WinCLIP", "shot0": [74.5, 65.8], "shot1": [70.1, 62.7]},
+        {"system": "AnomalyGPT", "shot0": [83.2, 72.8], "shot1": [89.8, 84.9]},
+        {"system": "AnomalyCLIP", "shot0": [86.7, 79.9], "shot1": null},
+        {"system": "AdaCLIP", "shot0": [81.9, 73.8], "shot1": null},
+        {"system": "AA-CLIP", "shot0": [85.2, 77.6], "shot1": null},
+        {"system": "UniVAD", "shot0": null, "shot1": [88.5, 82.7]}
+      ],
+      "caveats": [
+        "OmniAD does not state which images are evaluated, how the positive class is defined, or whether F1 is binary or macro.",
+        "Our F1 assumes positive = defective (binary F1), the anomaly-detection convention; macro-F1 is listed for reference.",
+        "OmniAD needs no threshold; the other baselines in Table 4 use a dataset-level threshold. Our readouts are discrete answers (no threshold).",
+        "Our test set is the 302-image DS-MVTec held-out split (219 defective / 83 normal)."
+      ]
+    },
+    "D": {
+      "source_url": "https://github.com/jam-cc/MMAD/blob/main/LEADERBOARD.md",
+      "section": "Additional reported results",
+      "fetch_date": "2026-12-17",
+      "rows": [
+        {"system": "GLLS Qwen3-VL 4B", "shot": "0", "AD": 82.6, "DC": 79.8, "DL": 77.1, "DD": 77.3, "DA": 91.3,
+         "source": {"arxiv": "2607.03817", "version": "v1", "table": "Table 1", "column": "MVTec-AD, 0-shot"}},
+        {"system": "GLLS Qwen2.5-VL 7B", "shot": "0", "AD": 84.0, "DC": 73.3, "DL": 77.4, "DD": 83.6, "DA": 92.4,
+         "source": {"arxiv": "2607.03817", "version": "v1", "table": "Table 1", "column": "MVTec-AD, 0-shot"}},
+        {"system": "GLLS Qwen3-VL 8B", "shot": "0", "AD": 88.6, "DC": 81.9, "DL": 86.2, "DD": 85.0, "DA": 93.9,
+         "source": {"arxiv": "2607.03817", "version": "v1", "table": "Table 1", "column": "MVTec-AD, 0-shot"}},
+        {"system": "GLLS Qwen3-VL 4B", "shot": "1", "AD": 96.4, "DC": 84.3, "DL": 83.2, "DD": 81.9, "DA": 92.5,
+         "source": {"arxiv": "2607.03817", "version": "v1", "table": "Table 1", "column": "MVTec-AD, 1-shot"}},
+        {"system": "GLLS Qwen2.5-VL 7B", "shot": "1", "AD": 93.1, "DC": 78.2, "DL": 79.8, "DD": 83.5, "DA": 92.7,
+         "source": {"arxiv": "2607.03817", "version": "v1", "table": "Table 1", "column": "MVTec-AD, 1-shot"}},
+        {"system": "GLLS Qwen3-VL 8B", "shot": "1", "AD": 96.5, "DC": 87.7, "DL": 89.3, "DD": 86.9, "DA": 95.5,
+         "source": {"arxiv": "2607.03817", "version": "v1", "table": "Table 1", "column": "MVTec-AD, 1-shot"}},
+        {"system": "Echo Qwen2-VL 7B", "shot": "retrieved", "AD": 89.65, "DC": 72.86, "DL": 76.11, "DD": 85.57,
+         "DA": 93.20,
+         "source": {"arxiv": "2501.15795", "version": "v1", "table": "Table 1", "column": "MVTec-AD"}}
+      ],
+      "caveats": [
+        "They evaluate all ~1,669 MVTec-AD images in MMAD (1-shot adds MMAD's template image); ours is the 302-image held-out test split of the same images.",
+        "We have no Defect Analysis (DA) questions, so DA is '—' for us and our mean is over 4 types (AD, DC, DL, DD). Published rows show the 4-type mean next to the 5-type mean.",
+        "The leaderboard marks these rows Protocol 'partial'; the leaderboard is updated over time, so the fetch date is recorded.",
+        "Ours (except native_zero) is fine-tuned on DS-MVTec train with the MMAD MCQ format; theirs are 0-shot, 1-shot or retrieval-augmented."
+      ]
+    },
+    "E_unusable": [
+      {"paper": "AnomalyR1", "source": {"arxiv": null, "version": null, "table": "Table 3", "column": "DS-MVTec"},
+       "values": {"AnomalyR1": 81.99, "Qwen2.5-VL 1-shot": 72.03},
+       "reason": "Only a 'macro-average' accuracy is given, without the question types it averages over; the base 1-shot average (64.37) does not match the paper's own Table 2 (62.94)."},
+      {"paper": "AnomalyR1", "source": {"arxiv": null, "version": null, "table": "Table 5", "column": "DS-MVTec"},
+       "values": {"AnomalyR1": 65.07},
+       "reason": "Titled Defect Detection, but the metric is not stated."},
+      {"paper": "Reason-IAD", "source": {"arxiv": null, "version": null, "table": "Table 3", "column": "MVTec"},
+       "values": {"Qwen3-VL-8B 1-shot": 90.36},
+       "reason": "Ablation table; the question type is not stated."}
+    ]
+  }
+}

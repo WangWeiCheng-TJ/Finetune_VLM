@@ -1,0 +1,32 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+# 打包與實驗產出不進repo(pack_for_colab.py要求working tree乾淨)
+dist/
+results/
+runs/
+*.zip
+*.pt
+*.npz
+# wave runner的串流log在session進行中持續寫入
+*.log
+
+# not released: archived notes, internal reviews and drafts, unused figures, staging work
+private/
+# LaTeX build outputs
+docs/tech_report/**/*.aux
+docs/tech_report/**/*.out
+docs/tech_report/**/*.bbl
+docs/tech_report/**/*.blg
+docs/tech_report/**/*.brf
+docs/tech_report/**/*.pdf
+docs/tech_report/*.aux
+docs/tech_report/*.out
+docs/tech_report/*.pdf
+
+# local MMAD data cache (configs/eval/*.json use data_dir "data")
+data/
+
+# ICCV paper source stays local until submission, the repo ships the dated preprint PDF in docs/preprint/
+docs/tech_report/iccv/

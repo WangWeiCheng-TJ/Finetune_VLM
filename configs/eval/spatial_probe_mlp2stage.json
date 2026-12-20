@@ -1,0 +1,11 @@
+{
+  "out_dir": "results/spatial_coordinate_probe_mlp2stage",
+  "runs": [
+    {"key": "mlp2stage256", "label": "MLP 256 tokens, 2-stage (VL-3B)", "session": "w15l4-vl3b-mlp-2stage-e5",
+     "run_name": "stitch_dinov2_mlp_2stage_vl3b__bf16__epochs5", "required": true},
+    {"key": "mlp256", "label": "MLP 256 tokens (VL-3B)", "session": "w14l4-vl3b-mlp-e5",
+     "run_name": "stitch_dinov2_mlp_vl3b__bf16__epochs5", "required": false},
+    {"key": "q64", "label": "Resampler 64 tokens (2-stage + LoRA, VL-3B)", "session": "w13l4-vl3b-2stage-lora-e5",
+     "run_name": "stitch_dinov2_resampler_2stage_lora_vl3b__bf16__epochs5", "required": false}
+  ]
+}

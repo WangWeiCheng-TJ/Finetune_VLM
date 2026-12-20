@@ -1,0 +1,8 @@
+# 只給mode: explicit的held-out config用(Wave 6.5 unseen_logical_*)，疊在toy_tiny.yaml之後(colab_runner.py --toy自動判斷)。
+# toy fixture沒有cable、capsule等類別；這裡把顯式清單換成widget/hole並標成logical，toy run才有未見影像可評估。數字不具實驗意義。
+split:
+  holdout_defects:
+    explicit: [widget/hole]
+    logical_labels: [widget/hole]
+unseen_eval:
+  knn_batch_size: 8

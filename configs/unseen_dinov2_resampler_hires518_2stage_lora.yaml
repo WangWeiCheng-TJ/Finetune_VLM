@@ -1,0 +1,191 @@
+# Wave 6：未見瑕疵類型的漏檢與解釋測試，518px + 2-stage + LLM-LoRA版。
+# 與unseen_dinov2_resampler_hires518_2stage.yaml只差llm.lora：看LoRA在未見瑕疵上會不會因過自信而漏檢(Wave 5的p>=0.9預測從115題增加到169題)。
+# 協定與5條裁決準則見docs/wave6_unseen_protocol.md。3個seed：再加configs/overlays/seed1.yaml、seed2.yaml各跑一次。
+run:
+  name: unseen_dinov2_resampler_hires518_2stage_lora
+  kind: stitch
+  backend: hf
+  seed: 0
+  sanity: none
+  deviated_from: null
+
+data:
+  source: mmad
+  hf_repo_id: jiang-cc/MMAD
+  hf_revision: 13e5c0e403fb9c9a09babfab20027bc03736fb97  # MMAD main on 2026-12-01
+  annotation_file: mmad.json
+  # 與MMAD官方LEADERBOARD.md公布的修正版mmad.json相同(8366 queries / 39670 questions，2026-12-01下載實測)
+  annotation_sha256: c219c6b0c8794c017519d398374b72522fe18649d0fbac1bc0c563501de08143
+  subset: DS-MVTec
+  archive_file: DS-MVTec.zip
+  archive_sha256: 1b0ff7b548021e977a755b02167c069dc03e701718d4436e635071f7e1f899f3
+  categories: [bottle, cable, capsule, carpet, grid, hazelnut, leather, metal_nut, pill, screw, tile, toothbrush,
+               transistor, wood, zipper]
+  max_images_per_label: null
+  selection_seed: 0
+  caption_source: ds_captions_xlsx
+  caption_file: DS-MVTec/captions.xlsx
+  normal_caption: "No defect is visible on the object."
+  tasks: [caption, classify, mcq]
+  mcq_types: [Anomaly Detection, Defect Classification, Defect Localization, Defect Description]
+
+split:
+  group_key: source_image
+  ratios: {train: 0.6, val: 0.2, test: 0.2}
+  seed: 0                    # 與Wave 4/5相同；3個seed重跑只改run.seed(configs/overlays/seed1.yaml、seed2.yaml)，test影像不變
+  k_shot: null
+  holdout_defects:           # 未見瑕疵類型：抽中的類型所有影像只進test，train/val零張(split_guard.holdout_defect_split雙重assert)
+    mode: one_per_category   # 瑕疵類型>=3種的category各抽1種；toothbrush只有1種，不參與
+    seed: 0                  # random.Random("0:holdout:<category>").choice(該類別排序後的瑕疵名稱)
+    min_defects_in_category: 3
+    explicit: null
+    # DS-MVTec seed=0抽出的14種(docs/wave6_unseen_protocol.md事先鎖定，tests/test_unseen_defect_escape.py重算比對)：
+    # bottle/broken_small cable/bent_wire capsule/scratch carpet/color grid/thread hazelnut/crack leather/fold
+    # metal_nut/bent pill/combined screw/thread_top tile/oil transistor/bent_lead wood/scratch zipper/broken_teeth
+    # logical anomaly：缺件、錯位、錯置、印字缺漏，每個局部patch單看都正常，異常在全域結構(MVTec LOCO的定義)
+    logical_labels: [cable/cable_swap, cable/missing_cable, cable/missing_wire, capsule/faulty_imprint,
+                     pill/faulty_imprint, transistor/misplaced]
+    train_k_shot: null       # Wave 6.5欄位：null = 0-shot，未見類型train/val零張
+
+vision:
+  family: dinov2
+  model_id: facebook/dinov2-with-registers-base
+  revision: main
+  image_size: 518            # 37x37 patch grid (DINOv2預訓練解析度)，Resampler一樣輸出64個token
+  image_mean: [0.485, 0.456, 0.406]
+  image_std: [0.229, 0.224, 0.225]
+  resample: bicubic
+  keep_cls: false
+  keep_registers: false
+  patch_pool: 1
+  dtype: float16
+
+projector:
+  kind: cross_attn_resampler # 64個query對1369個DINOv2 patch做1層cross-attention + FFN，約6.0M參數(5,960,448)
+  hidden_dim: 1536           # FFN寬度(與主實驗MLP的hidden相同)
+  activation: gelu
+  merge_factor: null
+  pre_norm: false
+  output_norm: none          # 不做norm對齊，讓diagnostics看到原始norm比
+  resampler:
+    num_queries: 64          # 8x8個query anchor：不論輸入grid多大，送進LLM的都是64個token(Flamingo也是64)
+    num_layers: 1            # Qwen-VL的adapter同樣只有一層cross-attention
+    num_heads: 12            # 每個head 64維
+    width: 768               # query與attention的寬度，等於DINOv2 hidden，key/value不另外投影
+    pos_embed: sincos_2d     # key加patch中心、query加8x8 anchor的2D sin-cos(同一座標系)；value不加位置
+
+llm:
+  model_id: Qwen/Qwen2.5-1.5B-Instruct
+  revision: main
+  load_mode: causal_lm
+  submodule: null
+  trust_remote_code: false
+  dtype: float16             # Colab T4不支援bf16；L4/A100/G4改bfloat16並把train.precision改bf16，記入deviations
+  load_in_4bit: false
+  attn_implementation: sdpa
+  lora:                      # Stage 1凍結LoRA，Stage 2合訓q_proj/v_proj，base權重100% SHA256凍結稽核
+    rank: 8
+    alpha: 16.0
+    dropout: 0.05
+    target_modules: [q_proj, v_proj]
+    lr: 1.0e-4
+
+prompt:
+  system: "You are an industrial visual inspection assistant."
+  caption_question: "Describe the defect in this image. If there is no defect, say so."
+  classify_question: "Which defect type does this image show?\n{options}\nAnswer with the option letter only."
+  mcq_question: "{question}\n{options}\nAnswer with the option letter only."
+  option_format: "{letter}. {text}"
+
+chat:
+  template: "<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n<image>\n{question}<|im_end|>\n<|im_start|>assistant\n"
+  image_placeholder: "<image>"
+  answer_suffix: "<|im_end|>"
+  max_length: 1024
+
+train:
+  epochs: 2
+  batch_size: 4
+  grad_accum: 4
+  lr: 5.0e-4
+  weight_decay: 0.0
+  warmup_ratio: 0.03
+  scheduler: cosine
+  grad_clip: 1.0
+  precision: fp16
+  max_overflow_skips: 50
+  select_by: val_loss
+  log_every: 20
+
+align:
+  stage1:
+    epochs: 10
+    batch_size: 64
+    lr: 1.0e-3
+    weight_decay: 0.0
+    warmup_ratio: 0.05
+    scheduler: cosine
+    grad_clip: 1.0
+    contrastive_weight: 1.0
+    cls_weight: 1.0
+    temperature: 0.07
+    select_by: val_loss
+    log_every: 5
+  stage2:
+    aux_contrastive_weight: 0.1
+    aux_cosine_weight: 0.0
+    aux_cls_weight: 0.1
+
+eval:
+  split: test
+  batch_size: 8
+  gen_batch_size: 8
+  caption_max_new_tokens: 96
+  keywords:
+    location: [top, bottom, left, right, upper, lower, center, centre, middle, edge, corner, side, inner, outer,
+               front, back, head, neck, tip, rim, border, interior, surface]
+    morphology: [broken, break, breakage, crack, scratch, hole, cut, bent, poke, squeeze, squeezed, contamination,
+                 color, glue, oil, rough, thread, misplaced, missing, flip, liquid, print, imprint, split, damaged,
+                 manipulated, stroke, frayed]
+
+diagnostics:
+  n_images: 96
+  swap_modes: [normal, different_label, random, zero]
+  swap_seed: 0
+  thresholds:
+    norm_ratio_low: 0.1
+    norm_ratio_high: 10.0
+    collapse_cosine: 0.9
+    swap_delta_nll_min: 0.05
+    flip_rate_min: 0.1
+    probe_good_macro_f1: 0.5
+    projector_gap_macro_f1: 0.15
+
+probe:
+  kind: ridge
+  pooling: [cls, mean, max]
+  lambdas: [0.1, 1.0, 10.0, 100.0, 1000.0]
+  standardize: true
+  std_eps: 1.0e-6
+  logistic_max_iter: 1000
+  feature_batch_size: 32
+
+unseen_eval:                   # split.holdout_defects存在時pipeline自動執行，寫unseen_report.json與unseen_predictions.jsonl
+  fpr_budget: 0.10             # 四種判定器都在val正常圖上鎖門檻：誤報<=10%；test只讀不調
+  ci_level: 0.95               # 漏檢率與誤報率的Clopper-Pearson區間
+  mcnemar_alpha: 0.05          # 裁決準則1：A與C在未見瑕疵上的exact McNemar
+  cascade_miss_ratio: 0.5      # 裁決準則3：D的未見漏檢<=較好單一判定器的一半
+  cascade_max_fpr_increase: 0.05  # 且test誤報增加<=5個百分點
+  explain_on: cascade          # 解釋忠實度只看被D(A OR C)攔下的未見瑕疵
+  grid_words:                  # caption方位詞 -> GT mask質心所在的3x3九宮格；事先由通用方位詞定義，不從caption統計挑選
+    top: [top, upper]
+    bottom: [bottom, lower]
+    left: [left]
+    right: [right]
+    center: [center, centre, middle]
+  knn_batch_size: 16           # kNN-to-normal memory bank抽patch時每批影像數(只影響速度)
+  calibration:                 # Wave 6.5：只用val classify題的字母log-prob擬合單一溫度T，凍結後套到test(A_cal)
+    t_min: 0.05                # T搜尋範圍；目標是val NLL最小(對1/T是凸函數，有界一維搜尋)
+    t_max: 20.0
+    ece_bins: 10               # ECE用10個等寬信心區間
+    confident_p: 0.9           # 高信心預測：選項機率最大值>=0.9(Round 2 §0.3的115題 vs 169題)

@@ -1,0 +1,9 @@
+# 15分鐘跑通用的精簡子集：4個類別(20個類別/缺陷標籤)、每個標籤最多6張、訓練1個epoch。
+# 只驗證真實權重下整條管線與診斷跑得通；數字不和全量run比較，run名稱帶__quick_subset、並列在deviations。
+data:
+  categories: [bottle, hazelnut, metal_nut, screw]
+  max_images_per_label: 6
+train:
+  epochs: 1
+diagnostics:
+  n_images: 24

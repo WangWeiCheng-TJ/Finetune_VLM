@@ -1,0 +1,44 @@
+cff-version: 1.2.0
+message: "If you use this code or its results, please cite it as below."
+type: software
+title: "How Far Does Replacing the Visual Front-End Take a VLM? A Case Study in Industrial Defect Inspection"
+abstract: >-
+  An isolate-replace-align protocol for finding which part of a vision-language model limits a domain task.
+  On Qwen2.5-VL-3B and DS-MVTec, adapting only the language model with LoRA recovers defect detection, while
+  defect-type identification remains limited by the native visual tokens. Replacing the native encoder with a
+  frozen DINOv2 front-end, aligned to the same language model through a two-stage cross-attention resampler,
+  raises defect-type accuracy by 62% at 224px with 28x fewer front-end GFLOPs. The repository also holds the
+  swap indicator, the unseen-defect stress test and the hierarchical open-set workflow.
+authors:
+  - family-names: Wang
+    given-names: Wei-Cheng
+repository-code: "https://github.com/WangWeiCheng-TJ/Finetune_VLM"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-19"
+keywords:
+  - vision-language model
+  - industrial anomaly detection
+  - defect classification
+  - Qwen2.5-VL
+  - DINOv2
+  - LoRA
+  - MMAD
+  - MVTec AD
+doi: 10.5281/zenodo.25393651
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.25393651
+    description: "Zenodo archive of the tagged release"
+preferred-citation:
+  type: generic
+  title: "How Far Does Replacing the Visual Front-End Take a VLM? A Case Study in Industrial Defect Inspection"
+  authors:
+    - family-names: Wang
+      given-names: Wei-Cheng
+  year: 2026
+  publisher:
+    name: Zenodo
+  doi: 10.5281/zenodo.25393651
+  url: "https://doi.org/10.5281/zenodo.25393651"
+  notes: Preprint
